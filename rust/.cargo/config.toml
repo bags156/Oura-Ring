@@ -1,0 +1,7 @@
+# 16 KB page alignment for Android 15+ devices (NDK r28 already defaults to it on
+# arm64; keep it explicit so older NDKs produce the same layout).
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

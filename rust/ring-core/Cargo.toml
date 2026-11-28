@@ -1,0 +1,35 @@
+[package]
+name = "ring-core"
+description = "Rust core of the Oura Ring Android app: BLE protocol session, local store, summaries and scores (UniFFI → Kotlin)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ringcore"
+# cdylib → libringcore.so for Android (and the host, for bindgen + tests); lib for tests.
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+# Pinned to the exact revisions open_health builds against (see README → Credits).
+oura-analysis = { git = "https://github.com/Th0rgal/open_oura", rev = "4f7957d3304c4084f0e1e703f3d84606bf10b781" }
+oura-store = { git = "https://github.com/Th0rgal/open_oura", rev = "4f7957d3304c4084f0e1e703f3d84606bf10b781" }
+oura-protocol = { git = "https://github.com/Th0rgal/open_oura", rev = "4f7957d3304c4084f0e1e703f3d84606bf10b781" }
+# the ring client + transport trait, WITHOUT btleplug (Android supplies the transport)
+oura-link = { git = "https://github.com/Th0rgal/open_oura", rev = "4f7957d3304c4084f0e1e703f3d84606bf10b781", default-features = false }
+oura-summary = { git = "https://github.com/Th0rgal/open_health", rev = "8f616ec5bdf569e7faecbcefa2b8eff6f69ae2bc" }
+uniffi = { version = "0.28", features = ["cli", "tokio"] }
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "time"] }
+async-trait = "0.1"
+getrandom = "0.2"
+thiserror = "1"
+anyhow = "1"
+serde_json = "1"
+rusqlite = { version = "0.31" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"

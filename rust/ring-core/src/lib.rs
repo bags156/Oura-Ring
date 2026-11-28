@@ -1,0 +1,297 @@
+//! `ringcore` — the Rust core of the Oura Ring Android app.
+//!
+//! * `upstream` — open_health's `oura-core` UniFFI surface (MIT), vendored: the BLE
+//!   session (auth → app stream → history drain → SQLite), pairing, factory reset,
+//!   summary/hourly-HR/events JSON and exports.
+//! * `ext` — extra ring operations (status/battery, live HR, latest vitals, features).
+//! * `view` — the app's view model: Readiness / Sleep / Activity scores, stress,
+//!   resilience and trends on top of `oura_summary::build_summary`.
+//! * `journal` — tags, workouts, rest mode and settings in a separate `journal.db`.
+//! * `demo` — a synthetic ring history for exploring the app before pairing.
+
+uniffi::setup_scaffolding!();
+
+pub mod demo;
+pub mod ext;
+pub mod journal;
+mod upstream;
+pub mod view;
+
+pub use ext::*;
+pub use upstream::*;
+
+use serde_json::{json, Value};
+
+fn now_unix_f() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn sql_err(e: rusqlite::Error) -> SyncError {
+    SyncError::Failed(e.to_string())
+}
+
+/// The app's whole view model (see `view.rs`). `tz_hours` is the phone's current
+/// UTC offset in hours (fractional allowed). Returns JSON, or `{ "error": … }`.
+#[uniffi::export]
+pub fn app_view_json(db_path: String, journal_path: String, tz_hours: f64, max_days: u32) -> String {
+    if !std::path::Path::new(&db_path).exists() {
+        return json!({ "has_data": false, "error": null, "days": [] }).to_string();
+    }
+    view::build_view(
+        std::path::Path::new(&db_path),
+        &journal_path,
+        &view::ViewOptions { tz_hours, now_unix: now_unix_f(), max_days: max_days as usize },
+    )
+    .to_string()
+}
+
+/// Write `days` of synthetic history into `db_path` (a separate demo database).
+#[uniffi::export]
+pub fn write_demo_data(db_path: String, days: u32, tz_hours: f64) -> Result<u32, SyncError> {
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path}-shm"));
+    demo::write_demo_database(&db_path, days, now_unix_f() as i64, tz_hours)
+        .map_err(|e| SyncError::Failed(e.to_string()))
+}
+
+// ── profile (profile.json next to the ring DB, as open_health stores it) ──────
+
+#[uniffi::export]
+pub fn get_profile_json(db_path: String) -> String {
+    oura_summary::read_profile(std::path::Path::new(&db_path)).to_json().to_string()
+}
+
+#[uniffi::export]
+pub fn set_profile_json(db_path: String, profile_json: String) -> Result<(), SyncError> {
+    let v: Value = serde_json::from_str(&profile_json).map_err(|e| SyncError::Failed(e.to_string()))?;
+    if let Some(dir) = std::path::Path::new(&db_path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    oura_summary::write_profile(std::path::Path::new(&db_path), &v)
+        .map(|_| ())
+        .map_err(|e| SyncError::Failed(e.to_string()))
+}
+
+// ── journal ──────────────────────────────────────────────────────────────────
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct HrPoint {
+    pub unix: i64,
+    pub bpm: f64,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct WorkoutInput {
+    /// 0 = new
+    pub id: i64,
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub kind: String,
+    pub intensity: String,
+    pub hr: Vec<HrPoint>,
+    /// Used when there is no heart rate to estimate from (manual entries).
+    pub kcal_override: Option<f64>,
+    pub note: String,
+    /// "live" | "manual" | "detected"
+    pub source: String,
+}
+
+/// Save a workout; average/max HR and calories (Keytel, from the profile) are
+/// computed here. Returns the row id.
+#[uniffi::export]
+pub fn journal_save_workout(journal_path: String, db_path: String, w: WorkoutInput) -> Result<i64, SyncError> {
+    let profile = oura_summary::read_profile(std::path::Path::new(&db_path));
+    let bpms: Vec<f64> = w.hr.iter().map(|p| p.bpm).filter(|b| (30.0..=230.0).contains(b)).collect();
+    let avg = (!bpms.is_empty()).then(|| bpms.iter().sum::<f64>() / bpms.len() as f64);
+    let max = bpms.iter().cloned().fold(None, |m: Option<f64>, b| Some(m.map_or(b, |m| m.max(b))));
+    let minutes = ((w.end_unix - w.start_unix).max(0) as f64) / 60.0;
+    let kcal = w.kcal_override.or_else(|| {
+        avg.map(|hr| journal::keytel_kcal_per_min(hr, profile.weight_kg, profile.age, profile.sex == 'F') * minutes)
+    });
+    // keep at most ~600 points for storage
+    let step = (w.hr.len() / 600).max(1);
+    let hr: Vec<(i64, f64)> = w.hr.iter().step_by(step).map(|p| (p.unix, p.bpm)).collect();
+    journal::save_workout(
+        &journal_path,
+        &journal::Workout {
+            id: w.id,
+            start_unix: w.start_unix,
+            end_unix: w.end_unix,
+            kind: w.kind,
+            intensity: w.intensity,
+            avg_hr: avg,
+            max_hr: max,
+            kcal,
+            hr,
+            note: w.note,
+            source: w.source,
+        },
+    )
+    .map_err(sql_err)
+}
+
+#[uniffi::export]
+pub fn journal_workouts_json(journal_path: String) -> String {
+    match journal::workouts(&journal_path) {
+        Ok(ws) => Value::Array(ws.iter().map(|w| w.to_json()).collect()).to_string(),
+        Err(e) => json!({ "error": e.to_string() }).to_string(),
+    }
+}
+
+#[uniffi::export]
+pub fn journal_add_tag(journal_path: String, unix: i64, tag: String, note: String) -> Result<i64, SyncError> {
+    journal::add_tag(&journal_path, unix, &tag, &note).map_err(sql_err)
+}
+
+#[uniffi::export]
+pub fn journal_tags_json(journal_path: String) -> String {
+    match journal::tags(&journal_path) {
+        Ok(t) => Value::Array(t).to_string(),
+        Err(e) => json!({ "error": e.to_string() }).to_string(),
+    }
+}
+
+/// Delete a row from `tags`, `workouts` or `spot_readings`.
+#[uniffi::export]
+pub fn journal_delete(journal_path: String, table: String, id: i64) -> Result<(), SyncError> {
+    journal::delete_row(&journal_path, &table, id).map_err(sql_err)
+}
+
+#[uniffi::export]
+pub fn journal_set_rest_mode(journal_path: String, on: bool) -> Result<(), SyncError> {
+    journal::set_rest_mode(&journal_path, on, now_unix_f() as i64).map_err(sql_err)
+}
+
+/// Hide a detected activity (`key` from `detected_activities`).
+#[uniffi::export]
+pub fn journal_dismiss(journal_path: String, key: String) -> Result<(), SyncError> {
+    journal::dismiss(&journal_path, &key).map_err(sql_err)
+}
+
+#[uniffi::export]
+pub fn journal_add_spot_reading(journal_path: String, kind: String, value: f64) -> Result<(), SyncError> {
+    journal::add_spot_reading(&journal_path, now_unix_f() as i64, &kind, value).map_err(sql_err)
+}
+
+#[uniffi::export]
+pub fn journal_spot_readings_json(journal_path: String, limit: u32) -> String {
+    match journal::spot_readings(&journal_path, limit) {
+        Ok(v) => Value::Array(v).to_string(),
+        Err(e) => json!({ "error": e.to_string() }).to_string(),
+    }
+}
+
+#[uniffi::export]
+pub fn journal_get_setting(journal_path: String, key: String) -> Option<String> {
+    journal::get_setting(&journal_path, &key)
+}
+
+#[uniffi::export]
+pub fn journal_set_setting(journal_path: String, key: String, value: String) -> Result<(), SyncError> {
+    journal::set_setting(&journal_path, &key, &value).map_err(sql_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ringcore-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn demo_data_produces_a_full_view() {
+        let dir = tmpdir("view");
+        let db = dir.join("oura.db").to_string_lossy().into_owned();
+        let journal = dir.join("journal.db").to_string_lossy().into_owned();
+        let n = write_demo_data(db.clone(), 30, -6.0).unwrap();
+        assert!(n > 10_000, "demo inserted {n} events");
+        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), -6.0, 60)).unwrap();
+        assert_eq!(v["has_data"], true, "{v}");
+        let days = v["days"].as_array().unwrap();
+        assert!(days.len() >= 28, "days {}", days.len());
+        // yesterday's wake date has all three scores
+        let with_all = days
+            .iter()
+            .filter(|d| d["readiness"]["score"].is_number() && d["sleep"]["score"].is_number() && d["activity"]["score"].is_number())
+            .count();
+        assert!(with_all >= 20, "days with all scores: {with_all}");
+        for d in days.iter().take(25) {
+            for k in ["readiness", "sleep", "activity"] {
+                if let Some(s) = d[k]["score"].as_f64() {
+                    assert!((0.0..=100.0).contains(&s), "{k} {s}");
+                }
+            }
+        }
+        // the rough patch two-thirds through the demo scores worse than a normal night
+        let readiness: Vec<f64> = days.iter().filter_map(|d| d["readiness"]["score"].as_f64()).collect();
+        let min = readiness.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = readiness.iter().cloned().fold(0.0, f64::max);
+        assert!(max - min >= 8.0, "readiness spread {min}..{max}");
+        assert!(v["trends"]["rhr"].as_array().unwrap().len() >= 25);
+        assert!(v["stress_available"].as_bool().unwrap(), "stress should be available");
+        assert!(v["resilience"]["available"].as_bool().unwrap());
+        assert!(v["bedtime"]["available"].as_bool().unwrap());
+        let today = &days[0];
+        assert_eq!(today["is_today"], true);
+        let s = &days[1]["sleep"];
+        assert!(s["stages_5min"].as_array().unwrap().len() > 50);
+        assert!(s["hr"].as_array().unwrap().len() > 20);
+        assert!(s["contributors"].as_array().unwrap().len() == 7);
+    }
+
+    #[test]
+    fn journal_round_trips_and_joins_onto_days() {
+        let dir = tmpdir("journal");
+        let db = dir.join("oura.db").to_string_lossy().into_owned();
+        let journal = dir.join("journal.db").to_string_lossy().into_owned();
+        write_demo_data(db.clone(), 10, 0.0).unwrap();
+        set_profile_json(db.clone(), r#"{"sex":"M","age":35,"height_m":1.8,"weight_kg":80,"ring_size":10}"#.into()).unwrap();
+        let now = now_unix_f() as i64;
+        let id = journal_save_workout(
+            journal.clone(),
+            db.clone(),
+            WorkoutInput {
+                id: 0,
+                start_unix: now - 3600,
+                end_unix: now - 600,
+                kind: "running".into(),
+                intensity: "hard".into(),
+                hr: (0..300).map(|i| HrPoint { unix: now - 3600 + i * 10, bpm: 140.0 + (i % 10) as f64 }).collect(),
+                kcal_override: None,
+                note: String::new(),
+                source: "live".into(),
+            },
+        )
+        .unwrap();
+        assert!(id > 0);
+        let ws: Value = serde_json::from_str(&journal_workouts_json(journal.clone())).unwrap();
+        let kcal = ws[0]["kcal"].as_f64().unwrap();
+        assert!((300.0..900.0).contains(&kcal), "kcal {kcal}");
+        journal_add_tag(journal.clone(), now - 100, "caffeine".into(), "late coffee".into()).unwrap();
+        journal_set_rest_mode(journal.clone(), true).unwrap();
+        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), 0.0, 30)).unwrap();
+        assert_eq!(v["rest_mode"]["active"], true);
+        let today = &v["days"][0];
+        assert!(today["tags"].as_array().unwrap().len() == 1 || v["days"][1]["tags"].as_array().unwrap().len() == 1);
+        journal_set_rest_mode(journal.clone(), false).unwrap();
+        journal_delete(journal.clone(), "workouts".into(), id).unwrap();
+        let ws: Value = serde_json::from_str(&journal_workouts_json(journal)).unwrap();
+        assert_eq!(ws.as_array().unwrap().len(), 0);
+        let p: Value = serde_json::from_str(&get_profile_json(db)).unwrap();
+        assert_eq!(p["weight_kg"], 80.0);
+    }
+
+    #[test]
+    fn missing_database_is_not_an_error() {
+        let v: Value = serde_json::from_str(&app_view_json("/nonexistent/x.db".into(), "/tmp/j.db".into(), 0.0, 10)).unwrap();
+        assert_eq!(v["has_data"], false);
+    }
+}

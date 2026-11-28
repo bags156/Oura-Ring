@@ -1,0 +1,269 @@
+//! The app's own journal: tags, workouts, rest mode, spot readings and settings.
+//!
+//! Kept in a separate SQLite file (`journal.db`) so the ring database stays exactly
+//! the upstream `oura-store` schema (and stays replayable on the desktop tools).
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    unix INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS workouts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_unix INTEGER NOT NULL,
+    end_unix INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    intensity TEXT NOT NULL DEFAULT '',
+    avg_hr REAL,
+    max_hr REAL,
+    kcal REAL,
+    hr_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual'
+);
+CREATE TABLE IF NOT EXISTS rest_mode (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_unix INTEGER NOT NULL,
+    end_unix INTEGER
+);
+CREATE TABLE IF NOT EXISTS spot_readings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    unix INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    value REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dismissed (
+    key TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
+pub fn open(path: &str) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn)
+}
+
+pub fn add_tag(path: &str, unix: i64, tag: &str, note: &str) -> rusqlite::Result<i64> {
+    let c = open(path)?;
+    c.execute(
+        "INSERT INTO tags (unix, tag, note) VALUES (?1, ?2, ?3)",
+        params![unix, tag.trim(), note.trim()],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+pub fn delete_row(path: &str, table: &str, id: i64) -> rusqlite::Result<()> {
+    let table = match table {
+        "tags" | "workouts" | "spot_readings" => table,
+        _ => return Ok(()),
+    };
+    let c = open(path)?;
+    c.execute(&format!("DELETE FROM {table} WHERE id = ?1"), params![id])?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Workout {
+    pub id: i64,
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub kind: String,
+    pub intensity: String,
+    pub avg_hr: Option<f64>,
+    pub max_hr: Option<f64>,
+    pub kcal: Option<f64>,
+    /// `[[unix, bpm], …]`
+    pub hr: Vec<(i64, f64)>,
+    pub note: String,
+    pub source: String,
+}
+
+impl Workout {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "start_unix": self.start_unix,
+            "end_unix": self.end_unix,
+            "duration_min": ((self.end_unix - self.start_unix) as f64 / 60.0).round(),
+            "kind": self.kind,
+            "intensity": self.intensity,
+            "avg_hr": self.avg_hr.map(f64::round),
+            "max_hr": self.max_hr.map(f64::round),
+            "kcal": self.kcal.map(f64::round),
+            "hr": self.hr.iter().map(|(t, v)| json!([t, v])).collect::<Vec<_>>(),
+            "note": self.note,
+            "source": self.source,
+        })
+    }
+}
+
+/// Keytel et al. (2005) energy expenditure from heart rate, kcal/min.
+pub fn keytel_kcal_per_min(hr: f64, weight_kg: f64, age: f64, female: bool) -> f64 {
+    let kj = if female {
+        -20.4022 + 0.4472 * hr - 0.1263 * weight_kg + 0.074 * age
+    } else {
+        -55.0969 + 0.6309 * hr + 0.1988 * weight_kg + 0.2017 * age
+    };
+    (kj / 4.184).max(0.0)
+}
+
+pub fn save_workout(path: &str, w: &Workout) -> rusqlite::Result<i64> {
+    let c = open(path)?;
+    let hr_json = serde_json::to_string(
+        &w.hr.iter().map(|(t, v)| json!([t, v])).collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".into());
+    if w.id > 0 {
+        c.execute(
+            "UPDATE workouts SET start_unix=?1, end_unix=?2, kind=?3, intensity=?4, avg_hr=?5,
+             max_hr=?6, kcal=?7, hr_json=?8, note=?9, source=?10 WHERE id=?11",
+            params![
+                w.start_unix, w.end_unix, w.kind, w.intensity, w.avg_hr, w.max_hr, w.kcal,
+                hr_json, w.note, w.source, w.id
+            ],
+        )?;
+        Ok(w.id)
+    } else {
+        c.execute(
+            "INSERT INTO workouts (start_unix, end_unix, kind, intensity, avg_hr, max_hr, kcal, hr_json, note, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                w.start_unix, w.end_unix, w.kind, w.intensity, w.avg_hr, w.max_hr, w.kcal,
+                hr_json, w.note, w.source
+            ],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+}
+
+pub fn workouts(path: &str) -> rusqlite::Result<Vec<Workout>> {
+    let c = open(path)?;
+    let mut st = c.prepare(
+        "SELECT id, start_unix, end_unix, kind, intensity, avg_hr, max_hr, kcal, hr_json, note, source
+         FROM workouts ORDER BY start_unix DESC",
+    )?;
+    let rows = st.query_map([], |r| {
+        let hr_json: String = r.get(8)?;
+        let hr = serde_json::from_str::<Vec<(i64, f64)>>(&hr_json).unwrap_or_default();
+        Ok(Workout {
+            id: r.get(0)?,
+            start_unix: r.get(1)?,
+            end_unix: r.get(2)?,
+            kind: r.get(3)?,
+            intensity: r.get(4)?,
+            avg_hr: r.get(5)?,
+            max_hr: r.get(6)?,
+            kcal: r.get(7)?,
+            hr,
+            note: r.get(9)?,
+            source: r.get(10)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn tags(path: &str) -> rusqlite::Result<Vec<Value>> {
+    let c = open(path)?;
+    let mut st = c.prepare("SELECT id, unix, tag, note FROM tags ORDER BY unix DESC")?;
+    let rows = st.query_map([], |r| {
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "unix": r.get::<_, i64>(1)?,
+            "tag": r.get::<_, String>(2)?,
+            "note": r.get::<_, String>(3)?,
+        }))
+    })?;
+    rows.collect()
+}
+
+pub fn add_spot_reading(path: &str, unix: i64, kind: &str, value: f64) -> rusqlite::Result<()> {
+    let c = open(path)?;
+    c.execute(
+        "INSERT INTO spot_readings (unix, kind, value) VALUES (?1, ?2, ?3)",
+        params![unix, kind, value],
+    )?;
+    Ok(())
+}
+
+pub fn spot_readings(path: &str, limit: u32) -> rusqlite::Result<Vec<Value>> {
+    let c = open(path)?;
+    let mut st = c.prepare("SELECT id, unix, kind, value FROM spot_readings ORDER BY unix DESC LIMIT ?1")?;
+    let rows = st.query_map(params![limit], |r| {
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "unix": r.get::<_, i64>(1)?,
+            "kind": r.get::<_, String>(2)?,
+            "value": r.get::<_, f64>(3)?,
+        }))
+    })?;
+    rows.collect()
+}
+
+/// Rest mode periods `(start, end)`; `end == None` means it is on now.
+pub fn rest_periods(path: &str) -> rusqlite::Result<Vec<(i64, Option<i64>)>> {
+    let c = open(path)?;
+    let mut st = c.prepare("SELECT start_unix, end_unix FROM rest_mode ORDER BY start_unix")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+pub fn set_rest_mode(path: &str, on: bool, now: i64) -> rusqlite::Result<()> {
+    let c = open(path)?;
+    let open_id: Option<i64> = c
+        .query_row(
+            "SELECT id FROM rest_mode WHERE end_unix IS NULL ORDER BY start_unix DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match (on, open_id) {
+        (true, None) => {
+            c.execute("INSERT INTO rest_mode (start_unix) VALUES (?1)", params![now])?;
+        }
+        (false, Some(id)) => {
+            c.execute("UPDATE rest_mode SET end_unix = ?1 WHERE id = ?2", params![now, id])?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn dismiss(path: &str, key: &str) -> rusqlite::Result<()> {
+    let c = open(path)?;
+    c.execute("INSERT OR IGNORE INTO dismissed (key) VALUES (?1)", params![key])?;
+    Ok(())
+}
+
+pub fn dismissed(path: &str) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let c = open(path)?;
+    let mut st = c.prepare("SELECT key FROM dismissed")?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+pub fn get_setting(path: &str, key: &str) -> Option<String> {
+    let c = open(path).ok()?;
+    c.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn set_setting(path: &str, key: &str, value: &str) -> rusqlite::Result<()> {
+    let c = open(path)?;
+    c.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
