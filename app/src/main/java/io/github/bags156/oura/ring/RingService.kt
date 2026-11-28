@@ -70,6 +70,7 @@ class RingService : Service() {
         if (action == ACTION_STOP) {
             RingManager.stopLive()
             if (WorkoutTracker.state.value.active) WorkoutTracker.stop()
+            if (job?.isActive != true) stopSelf()
             return START_NOT_STICKY
         }
         val title = when (action) {

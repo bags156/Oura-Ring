@@ -235,20 +235,36 @@ fn load_met_minutes(
     out
 }
 
+/// Daytime beats for stress: Ring 5's quality-gated green-LED IBIs, or — on rings
+/// without that stream (Gen 3 / Ring 4) — the plausible beats of `ibi_and_amplitude`.
 fn load_day_beats(
     conn: &rusqlite::Connection,
     clock: &RingClock,
     now: f64,
     since_unix: f64,
 ) -> BeatPackets {
+    let green = load_beats_named(conn, clock, now, since_unix, "green_ibi_quality_event");
+    if green.len() >= 50 {
+        return green;
+    }
+    load_beats_named(conn, clock, now, since_unix, "ibi_and_amplitude_event")
+}
+
+fn load_beats_named(
+    conn: &rusqlite::Connection,
+    clock: &RingClock,
+    now: f64,
+    since_unix: f64,
+    name: &str,
+) -> BeatPackets {
     let mut out = BeatPackets::new();
     let Ok(mut st) = conn.prepare(
         "SELECT ring_timestamp, captured_unix, decoded_json FROM events
-         WHERE name = 'green_ibi_quality_event' AND decoded_json IS NOT NULL",
+         WHERE name = ?1 AND decoded_json IS NOT NULL",
     ) else {
         return out;
     };
-    let Ok(rows) = st.query_map([], |r| {
+    let Ok(rows) = st.query_map([name], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
     }) else {
         return out;
@@ -259,14 +275,14 @@ fn load_day_beats(
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(&js) else { continue };
-        let (Some(ibi), Some(q)) = (v["ibi_ms"].as_array(), v["quality"].as_array()) else {
-            continue;
-        };
+        let Some(ibi) = v["ibi_ms"].as_array() else { continue };
+        // green IBIs carry a per-beat quality flag (1 = good); amplitude IBIs don't
+        let quality = v["quality"].as_array();
         let beats: Vec<f64> = ibi
             .iter()
-            .zip(q.iter())
-            .filter(|(_, q)| q.as_i64() == Some(1))
-            .filter_map(|(i, _)| i.as_f64())
+            .enumerate()
+            .filter(|(k, _)| quality.map_or(true, |q| q.get(*k).and_then(|x| x.as_i64()) == Some(1)))
+            .filter_map(|(_, i)| i.as_f64())
             .filter(|i| (300.0..=2000.0).contains(i))
             .collect();
         if beats.len() >= 3 {

@@ -19,6 +19,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -94,10 +95,13 @@ fun LiveScreen(nav: Nav) {
     val context = LocalContext.current
     val gate = rememberBluetoothGate()
     LaunchedEffect(Unit) {
-        if (Repository.prefs.demoMode || !Repository.vault.hasKey()) return@LaunchedEffect
+        if (Repository.prefs.demoMode || !Repository.vault.hasKey() || WorkoutTracker.state.value.active) return@LaunchedEffect
         if (!live.running) gate { RingService.start(context, RingService.ACTION_LIVE) }
     }
-    DetailScaffold("Live heart rate", onBack = { RingManager.stopLive(); nav.pop() }) {
+    DisposableEffect(Unit) {
+        onDispose { if (!WorkoutTracker.state.value.active) RingManager.stopLive() }
+    }
+    DetailScaffold("Live heart rate", onBack = { nav.pop() }) {
         item {
             Column(Modifier.fillMaxWidth().padding(vertical = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(live.bpm?.toString() ?: "—", fontSize = 96.sp, fontWeight = FontWeight.Light, color = Palette.Heart)

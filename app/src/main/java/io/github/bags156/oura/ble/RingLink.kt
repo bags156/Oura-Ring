@@ -116,6 +116,8 @@ class RingLink private constructor(
             ?: throw IOException("Android refused to open a Bluetooth connection")
         gatt = g
         connected.await()
+        // let a bonded link finish encrypting before the first GATT request
+        delay(if (device.bondState == BluetoothDevice.BOND_BONDED) 600 else 250)
 
         stage = "negotiating MTU"
         runCatching { gattOp(8_000) { g.requestMtu(247) } }

@@ -51,6 +51,14 @@ jobs:
           set -o pipefail
           ./gradlew --no-daemon -PskipRust testDebugUnitTest lintDebug assembleDebug 2>&1 | tee gradle.log
 
+      - name: Show lint findings
+        if: always()
+        run: |
+          f=app/build/reports/lint-results.txt
+          [ -f "$f" ] || exit 0
+          grep -E ': (Error|Warning):' "$f" | sed -E 's#^.*/app/src/main/##' | head -80 || true
+          tail -2 "$f"
+
       - name: Summarize errors
         if: failure()
         run: |

@@ -251,7 +251,10 @@ object RingManager {
                 }
             }.also { r ->
                 r.onFailure { idle("Pairing failed: ${readable(it)}") }
-                r.onSuccess { idle("Paired") }
+                r.onSuccess {
+                    idle("Paired")
+                    Repository.refresh()
+                }
             }
         }
 
