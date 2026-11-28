@@ -29,7 +29,11 @@ cd "$RUST"
 # 1. Kotlin bindings, generated from an unstripped host build (release builds strip
 #    the metadata UniFFI reads).
 cargo build -p ring-core --lib
-HOST_LIB="$(ls target/debug/libringcore.so target/debug/libringcore.dylib 2>/dev/null | head -1)"
+HOST_LIB=""
+for f in target/debug/libringcore.so target/debug/libringcore.dylib; do
+  [ -f "$f" ] && HOST_LIB="$f" && break
+done
+[ -n "$HOST_LIB" ] || { echo "host library not found" >&2; exit 1; }
 rm -rf "$OUT_KT" && mkdir -p "$OUT_KT"
 cargo run -q -p ring-core --bin uniffi-bindgen -- generate --library "$HOST_LIB" \
   --language kotlin --out-dir "$OUT_KT" --config ring-core/uniffi.toml --no-format
