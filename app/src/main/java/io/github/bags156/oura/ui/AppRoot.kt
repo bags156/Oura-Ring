@@ -83,8 +83,7 @@ class Nav {
 }
 
 @Composable
-fun AppRoot() {
-    val nav = remember { Nav() }
+fun AppRoot(nav: Nav = remember { Nav() }) {
     val view by Repository.view.collectAsState()
     var onboarded by remember { mutableStateOf(Repository.prefs.onboarded || Repository.prefs.demoMode || Repository.vault.hasKey()) }
 

@@ -26,8 +26,9 @@ android {
         versionCode = versionCodeOf(appVersion)
         versionName = appVersion
         ndk {
-            // The Rust core is built for 64-bit ARM phones only (scripts/build-rust.sh).
-            abiFilters += listOf("arm64-v8a")
+            // The Rust core is built for 64-bit ARM phones (scripts/build-rust.sh); the
+            // screenshot workflow adds x86_64 for the emulator with -Pabis=arm64-v8a,x86_64.
+            abiFilters += ((project.findProperty("abis") as String?)?.split(",") ?: listOf("arm64-v8a"))
         }
     }
 
@@ -61,6 +62,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     // Outputs of scripts/build-rust.sh: the Rust core and its generated Kotlin bindings.

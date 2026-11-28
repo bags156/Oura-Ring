@@ -13,20 +13,62 @@ import io.github.bags156.oura.data.Repository
 import io.github.bags156.oura.ring.RingManager
 import io.github.bags156.oura.ring.RingService
 import io.github.bags156.oura.ring.WorkoutTracker
+import androidx.lifecycle.lifecycleScope
 import io.github.bags156.oura.ui.AppRoot
+import io.github.bags156.oura.ui.Nav
 import io.github.bags156.oura.ui.Palette
 import io.github.bags156.oura.ui.RingTheme
+import io.github.bags156.oura.ui.Screen
+import io.github.bags156.oura.ui.Tab
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val nav = Nav()
+        if (BuildConfig.DEBUG) applyDebugExtras(nav)
         setContent {
             RingTheme {
                 Surface(Modifier.fillMaxSize().safeDrawingPadding(), color = Palette.Bg) {
-                    AppRoot()
+                    AppRoot(nav)
                 }
             }
+        }
+    }
+
+    /**
+     * Debug builds only (used by scripts/screenshots.sh):
+     * `--es demo 1` switches to demo data, `--es tab sleep` picks a tab,
+     * `--es screen readiness` opens a screen, `--ei day 1` picks a day.
+     */
+    private fun applyDebugExtras(nav: Nav) {
+        val i = intent ?: return
+        if (i.getStringExtra("demo") != null) {
+            Repository.prefs.demoMode = true
+            Repository.prefs.onboarded = true
+            lifecycleScope.launch { Repository.enterDemo() }
+        }
+        i.getStringExtra("tab")?.let { t -> Tab.entries.firstOrNull { it.name.equals(t, ignoreCase = true) }?.let { nav.tab = it } }
+        nav.dayIndex = i.getIntExtra("day", 0)
+        when (i.getStringExtra("screen")) {
+            "readiness" -> nav.push(Screen.Readiness)
+            "heart" -> nav.push(Screen.Heart)
+            "live" -> nav.push(Screen.Live)
+            "workout" -> nav.push(Screen.Workout)
+            "stress" -> nav.push(Screen.Stress)
+            "trends" -> nav.push(Screen.Trends(i.getStringExtra("metric") ?: "readiness"))
+            "resilience" -> nav.push(Screen.Resilience)
+            "symptoms" -> nav.push(Screen.Symptoms)
+            "profile" -> nav.push(Screen.Profile)
+            "goals" -> nav.push(Screen.Goals)
+            "data" -> nav.push(Screen.Data)
+            "features" -> nav.push(Screen.Features)
+            "locate" -> nav.push(Screen.Locate)
+            "about" -> nav.push(Screen.About)
+            "pair" -> nav.push(Screen.Pair)
+            "sync" -> nav.push(Screen.BackgroundSync)
+            "diagnostics" -> nav.push(Screen.Diagnostics)
         }
     }
 
