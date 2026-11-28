@@ -240,10 +240,10 @@ fun StressScreen(nav: Nav, view: AppView?) {
         item {
             SectionTitle("Time in each state")
             Card {
-                KeyValue("Stressed", Fmt.dur(st.stressed), Palette.Stressed)
-                KeyValue("Engaged", Fmt.dur(st.engaged), Palette.Engaged)
-                KeyValue("Relaxed", Fmt.dur(st.relaxed), Palette.Relaxed)
-                KeyValue("Restored", Fmt.dur(st.restored), Palette.Restored)
+                KeyValue("Stressed", Fmt.dur(st.stressed), valueColor = Palette.Stressed)
+                KeyValue("Engaged", Fmt.dur(st.engaged), valueColor = Palette.Engaged)
+                KeyValue("Relaxed", Fmt.dur(st.relaxed), valueColor = Palette.Relaxed)
+                KeyValue("Restored", Fmt.dur(st.restored), valueColor = Palette.Restored)
             }
             Note("Each 15-minute stretch where you were still is compared with your own daytime heart rate and HRV. Moving time is left out. This is the app's estimate, not Oura's stress model.")
         }
