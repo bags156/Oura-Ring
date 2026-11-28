@@ -175,7 +175,7 @@ fun WorkoutScreen(nav: Nav) {
                 Column(Modifier.fillMaxWidth().padding(vertical = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(st.kind.replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.titleLarge)
                     Text(
-                        String.format("%d:%02d:%02d", elapsed / 3600, (elapsed / 60) % 60, elapsed % 60),
+                        String.format(java.util.Locale.US, "%d:%02d:%02d", elapsed / 3600, (elapsed / 60) % 60, elapsed % 60),
                         fontSize = 56.sp,
                         fontWeight = FontWeight.Light,
                     )
