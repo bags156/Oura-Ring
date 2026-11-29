@@ -62,6 +62,8 @@ import io.github.bags156.oura.data.AppView
 import io.github.bags156.oura.data.Profile
 import io.github.bags156.oura.data.Repository
 import io.github.bags156.oura.data.arr
+import io.github.bags156.oura.data.bool
+import io.github.bags156.oura.data.int
 import io.github.bags156.oura.data.num
 import io.github.bags156.oura.data.points
 import io.github.bags156.oura.health.HealthConnectExporter
@@ -142,6 +144,14 @@ fun RingScreen(nav: Nav, view: AppView?) {
         item { SectionTitle("You") }
         item { MenuRow(AppIcons.Settings, "Profile", "Age, sex, height, weight · used for calories & VO₂ max") { nav.push(Screen.Profile) } }
         item { MenuRow(AppIcons.Activity, "Goals & units", "Activity target, steps, imperial/metric") { nav.push(Screen.Goals) } }
+        item {
+            val c = view?.calibration
+            MenuRow(
+                AppIcons.Check,
+                "Oura history & calibration",
+                if (c.bool("active")) "Calibrated to ${c.int("days")} days of your Oura scores" else "Import your Oura export to match its scoring to you",
+            ) { nav.push(Screen.Calibration) }
+        }
         item { MenuRow(AppIcons.Health, "Health Connect", if (prefs.healthConnect) "Exporting" else "Off") { nav.push(Screen.Data) } }
         item { SectionTitle("Data & security") }
         item { MenuRow(AppIcons.Tag, "Export & backup", "Database backup, research CSVs, journal") { nav.push(Screen.Data) } }
@@ -610,13 +620,13 @@ This app talks to an Oura Ring (Gen 3, Ring 4 or Ring 5) directly over Bluetooth
 How it works
 • Bluetooth protocol, event decoders and analysis come from the open-source open_oura and open_health projects (MIT), which reverse-engineered the ring and verified it on a Ring 5.
 • The ring itself records heart beats, HRV, skin temperature, blood oxygen, movement and its own sleep stages. This app downloads that history and computes everything else on the phone.
-• Readiness, Sleep and Activity scores use Oura's contributor sets and the weights open_oura recovered by calibration. They track Oura's numbers closely but aren't identical.
-• Daytime stress, resilience, bedtime guidance and detected workouts are this app's own estimates.
+• Readiness, Sleep and Activity scores use Oura's contributor sets, Oura's published thresholds and the weights open_oura recovered. Import your Oura data export (Ring → Oura history & calibration) and every curve, weight, your activity goal and your step count are fitted to how Oura scored you — the screen shows the remaining error.
+• Daytime stress and resilience follow Oura's published design (heart rate, HRV and finger temperature against your own baseline); with an import, their levels match your Oura history. Bedtime guidance and detected workouts are this app's own.
 
 What it can't do
-• Oura Advisor (AI), Health Radar / blood-pressure signals, cardiovascular age, Oura's stress and resilience models, automatic workout-type recognition, meals and glucose, Health Records and care services all depend on Oura's servers or proprietary models.
+• Oura Advisor (AI), Health Radar / blood-pressure signals, cardiovascular age, Oura's phone-side sleep staging and Real Steps models, automatic workout-type recognition, meals and glucose, Health Records and care services all depend on Oura's servers or proprietary models.
 • Firmware updates. To update the ring's firmware, reset it and set it up in the Oura app, then pair it here again.
-• Steps are estimated from movement intensity.
+• Steps are estimated from movement intensity — calibrated to your own Oura step counts if you import your history.
 
 This is an independent project, not affiliated with or endorsed by Oura. Not a medical device.
 """

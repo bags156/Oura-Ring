@@ -1,0 +1,709 @@
+//! A synthetic Oura data export (Membership Hub format) with a known "truth":
+//! sub-scores come from curves and weights that differ from the app's built-in
+//! ones, so tests can check that calibration recovers them — and demo mode can
+//! show a calibrated app before you have a real export.
+
+use std::io::Write;
+
+use serde_json::json;
+
+use crate::calib::{self, pw, Day, Feats};
+
+struct Rng(u64);
+
+impl Rng {
+    fn u(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn n(&mut self) -> f64 {
+        let (a, b) = (self.u().max(1e-12), self.u());
+        (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+    }
+}
+
+const TRUE_CADENCE: [f64; 12] = [
+    0.0, 8.0, 30.0, 55.0, 80.0, 98.0, 108.0, 118.0, 126.0, 140.0, 150.0, 155.0,
+];
+const TRUE_KCAL: f64 = 1.08;
+
+fn truth_sub(score: &str, key: &str, f: &Feats) -> Option<f64> {
+    let g = |k: &str| f.get(k).copied();
+    let v = match (score, key) {
+        ("sleep", "total_sleep") => pw(
+            g("total_sleep_h")?,
+            &[
+                (5.0, 40.0),
+                (6.0, 62.0),
+                (7.0, 82.0),
+                (7.5, 90.0),
+                (8.2, 100.0),
+                (9.5, 98.0),
+            ],
+        ),
+        ("sleep", "efficiency") => pw(
+            g("efficiency")?,
+            &[
+                (75.0, 35.0),
+                (82.0, 60.0),
+                (88.0, 82.0),
+                (93.0, 96.0),
+                (96.0, 100.0),
+            ],
+        ),
+        ("sleep", "restfulness") => {
+            100.0 - 260.0 * g("awake_frac")? + 0.3 * (g("efficiency")? - 88.0)
+        }
+        ("sleep", "rem_sleep") => pw(
+            g("rem_min")?,
+            &[(40.0, 40.0), (70.0, 70.0), (100.0, 92.0), (120.0, 100.0)],
+        ),
+        ("sleep", "deep_sleep") => pw(
+            g("deep_min")?,
+            &[(30.0, 40.0), (60.0, 75.0), (85.0, 95.0), (100.0, 100.0)],
+        ),
+        ("sleep", "latency") => pw(
+            g("latency_min")?,
+            &[
+                (2.0, 60.0),
+                (8.0, 90.0),
+                (15.0, 100.0),
+                (25.0, 92.0),
+                (45.0, 60.0),
+            ],
+        ),
+        ("sleep", "timing") => {
+            100.0 - 3.5 * (g("mid_h")? - 27.0).powi(2) - 12.0 * g("mid_reg").unwrap_or(0.0)
+        }
+        ("readiness", "resting_heart_rate") => pw(
+            g("rhr_delta")?,
+            &[
+                (-8.0, 92.0),
+                (-3.0, 100.0),
+                (0.0, 96.0),
+                (2.0, 86.0),
+                (4.0, 70.0),
+                (7.0, 48.0),
+            ],
+        ),
+        ("readiness", "previous_night") => pw(
+            g("sleep_score")?,
+            &[
+                (50.0, 45.0),
+                (65.0, 65.0),
+                (75.0, 80.0),
+                (85.0, 96.0),
+                (90.0, 100.0),
+            ],
+        ),
+        ("readiness", "hrv_balance") => pw(
+            g("hrv_bal_pct")?,
+            &[
+                (-25.0, 30.0),
+                (-12.0, 60.0),
+                (-4.0, 85.0),
+                (2.0, 97.0),
+                (8.0, 100.0),
+            ],
+        ),
+        ("readiness", "body_temperature") => 100.0 - 70.0 * g("temp_dev")?.abs(),
+        ("readiness", "sleep_balance") => pw(
+            g("sleep_bal_h")?,
+            &[(6.0, 45.0), (6.8, 70.0), (7.4, 88.0), (7.9, 100.0)],
+        ),
+        ("readiness", "previous_day_activity") => pw(
+            g("prev_act_ratio")?,
+            &[
+                (0.2, 55.0),
+                (0.7, 85.0),
+                (1.0, 96.0),
+                (1.5, 100.0),
+                (2.5, 80.0),
+            ],
+        ),
+        ("readiness", "recovery_index") => pw(
+            g("recovery_h_4")?,
+            &[(1.0, 30.0), (3.0, 62.0), (5.0, 88.0), (6.5, 100.0)],
+        ),
+        ("readiness", "activity_balance") => pw(
+            g("act_bal_ratio")?,
+            &[
+                (0.5, 55.0),
+                (0.85, 88.0),
+                (1.0, 97.0),
+                (1.2, 100.0),
+                (1.8, 80.0),
+            ],
+        ),
+        ("readiness", "sleep_regularity") => pw(
+            g("regularity_h")?,
+            &[(0.3, 98.0), (0.6, 88.0), (1.0, 72.0), (1.6, 52.0)],
+        ),
+        ("activity", "stay_active") => pw(
+            g("inactive_h")?,
+            &[(6.0, 100.0), (8.0, 85.0), (10.0, 62.0), (12.0, 40.0)],
+        ),
+        ("activity", "move_every_hour") => pw(
+            g("long_inactive")?,
+            &[(0.0, 100.0), (1.0, 80.0), (2.0, 62.0), (4.0, 35.0)],
+        ),
+        ("activity", "meet_daily_targets") => pw(
+            g("target_days7")?,
+            &[
+                (0.0, 10.0),
+                (2.0, 45.0),
+                (4.0, 75.0),
+                (6.0, 95.0),
+                (7.0, 100.0),
+            ],
+        ),
+        ("activity", "training_frequency") => pw(
+            g("train_days7_15")?,
+            &[(0.0, 20.0), (2.0, 65.0), (3.0, 85.0), (5.0, 100.0)],
+        ),
+        ("activity", "training_volume") => pw(
+            g("volume7")?,
+            &[
+                (200.0, 30.0),
+                (800.0, 62.0),
+                (1500.0, 88.0),
+                (2200.0, 100.0),
+            ],
+        ),
+        ("activity", "recovery_time") => {
+            pw(g("easy_days7")?, &[(0.0, 60.0), (1.0, 90.0), (2.0, 100.0)])
+        }
+        _ => return None,
+    };
+    Some(v.clamp(1.0, 100.0))
+}
+
+fn truth_weight(score: &str, key: &str) -> f64 {
+    match (score, key) {
+        ("sleep", "total_sleep") => 33.0,
+        ("sleep", "efficiency") => 11.0,
+        ("sleep", "restfulness") => 16.0,
+        ("sleep", "rem_sleep") => 11.0,
+        ("sleep", "deep_sleep") => 9.0,
+        ("sleep", "latency") => 10.0,
+        ("sleep", "timing") => 10.0,
+        ("readiness", "resting_heart_rate") => 16.0,
+        ("readiness", "previous_night") => 13.0,
+        ("readiness", "hrv_balance") => 15.0,
+        ("readiness", "body_temperature") => 11.0,
+        ("readiness", "sleep_balance") => 12.0,
+        ("readiness", "previous_day_activity") => 8.0,
+        ("readiness", "recovery_index") => 10.0,
+        ("readiness", "activity_balance") => 7.0,
+        ("readiness", "sleep_regularity") => 8.0,
+        ("activity", "stay_active") => 16.0,
+        ("activity", "move_every_hour") => 29.0,
+        ("activity", "meet_daily_targets") => 23.0,
+        ("activity", "training_frequency") => 11.0,
+        ("activity", "training_volume") => 12.0,
+        ("activity", "recovery_time") => 9.0,
+        _ => 0.0,
+    }
+}
+
+/// Score every day of `score` with the truth model; writes `score` and its
+/// contributors into `Day::oura`.
+fn apply_truth(days: &mut [Day], score: &str, rng: &mut Rng) {
+    let feats = calib::engineer(days, 8.0);
+    for (d, f) in days.iter_mut().zip(&feats) {
+        let (mut num, mut den) = (0.0, 0.0);
+        for s in calib::specs_for(score) {
+            let w = truth_weight(score, s.key);
+            if let Some(v) = truth_sub(score, s.key, f) {
+                let v = (v + 1.2 * rng.n()).clamp(1.0, 100.0).round();
+                d.oura.insert(format!("{score}.{}", s.key), v);
+                num += w * v;
+                den += w;
+            }
+        }
+        if den >= 60.0 {
+            let total = (num / den).round();
+            d.oura.insert(score.to_string(), total);
+            match score {
+                "sleep" => d.sleep_score = Some(total),
+                "readiness" => d.readiness_score = Some(total),
+                _ => {}
+            }
+        }
+    }
+}
+
+struct Raw {
+    met: Vec<f64>,
+    hr: Vec<f64>,
+    bed_start_naive: f64,
+    bed_end_naive: f64,
+    nap: bool,
+    run: Option<(f64, f64)>,
+}
+
+fn iso(naive: f64, tz_hours: f64) -> String {
+    let day = (naive / 86_400.0).floor() as i64;
+    let sec = naive - day as f64 * 86_400.0;
+    let (y, m, d) = oura_summary::civil(day);
+    let (hh, mm, ss) = (
+        (sec / 3600.0) as i64,
+        ((sec % 3600.0) / 60.0) as i64,
+        (sec % 60.0) as i64,
+    );
+    let off = (tz_hours * 60.0).round() as i64;
+    let sign = if off < 0 { '-' } else { '+' };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.000{sign}{:02}:{:02}",
+        off.abs() / 60,
+        off.abs() % 60
+    )
+}
+
+fn ymd(day: i64) -> String {
+    let (y, m, d) = oura_summary::civil(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn q(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Generate `n_days` of history ending on `last_day` (days since epoch), in
+/// `tz_hours`, as an Oura export ZIP at `path`.
+pub fn write_export(
+    path: &str,
+    n_days: u32,
+    last_day: i64,
+    tz_hours: f64,
+    seed: u64,
+) -> std::io::Result<()> {
+    let mut rng = Rng(seed | 1);
+    let first = last_day - n_days as i64 + 1;
+    let mut days: Vec<Day> = Vec::new();
+    let mut raws: Vec<Raw> = Vec::new();
+    let weight = 78.0;
+    let mut sick = 0;
+    for day in first..=last_day {
+        let weekend = matches!((day + 4).rem_euclid(7), 0 | 6);
+        if sick == 0 && rng.u() < 0.02 {
+            sick = 3;
+        }
+        let ill = sick > 0;
+        sick = (sick - 1).max(0);
+        let mut d = Day {
+            day,
+            imported: true,
+            ..Default::default()
+        };
+        let bed_h = 23.1 + 0.5 * rng.n() + if weekend { 0.6 } else { 0.0 };
+        let in_bed = (470.0 + 35.0 * rng.n()).clamp(300.0, 620.0);
+        let eff = (89.0 + 3.5 * rng.n() - if ill { 4.0 } else { 0.0 }).clamp(70.0, 97.0);
+        let total = in_bed * eff / 100.0;
+        let deep = (72.0 + 16.0 * rng.n()).clamp(20.0, 130.0);
+        let rem = (96.0 + 18.0 * rng.n()).clamp(30.0, 150.0);
+        d.in_bed_min = Some(in_bed.round());
+        d.total_sleep_min = Some(total.round());
+        d.efficiency = Some(eff.round());
+        d.deep_min = Some(deep.round());
+        d.rem_min = Some(rem.round());
+        d.light_min = Some((total - deep - rem).max(0.0).round());
+        d.awake_min = Some((in_bed - total).round());
+        d.latency_min = Some((11.0 + 6.0 * rng.n()).clamp(1.0, 60.0).round());
+        let bed_start_naive = (day - 1) as f64 * 86_400.0 + bed_h * 3600.0;
+        let bed_end_naive = bed_start_naive + in_bed * 60.0;
+        d.bed_start_h = Some(if bed_h < 12.0 { bed_h + 24.0 } else { bed_h });
+        d.bed_end_h = Some((bed_end_naive.rem_euclid(86_400.0)) / 3600.0);
+        let low = (52.0 + 2.0 * rng.n() + if ill { 5.0 } else { 0.0 }).round();
+        d.lowest_hr = Some(low);
+        d.avg_hrv = Some(
+            (58.0 + 8.0 * rng.n() - 2.0 * (low - 52.0))
+                .max(12.0)
+                .round(),
+        );
+        d.temp_dev = Some(((0.15 * rng.n() + if ill { 0.7 } else { 0.0 }) * 100.0).round() / 100.0);
+        d.breath = Some((14.5 + 0.6 * rng.n()).max(8.0));
+        // overnight HR every 5 min: falls to the low point, then drifts up
+        let n5 = (in_bed / 5.0) as usize;
+        let low_at = (0.25 + 0.35 * rng.u()) * n5 as f64;
+        let hr: Vec<f64> = (0..n5)
+            .map(|i| {
+                let i = i as f64;
+                let v = if i < low_at {
+                    low + 10.0 * (1.0 - i / low_at)
+                } else {
+                    low + 4.0 * (i - low_at) / (n5 as f64 - low_at).max(1.0)
+                };
+                (v + 0.8 * rng.n()).round()
+            })
+            .collect();
+        for (k, tol) in calib::RECOVERY_TOLS.iter().enumerate() {
+            let pts: Vec<(f64, f64)> = hr
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (bed_start_naive + i as f64 * 300.0, *b))
+                .collect();
+            d.recovery_h[k] = calib::recovery_hours(&pts, bed_end_naive, *tol);
+        }
+        // daytime minute METs from 04:00
+        let wake_min = ((bed_end_naive - (day as f64 * 86_400.0 + 4.0 * 3600.0)) / 60.0)
+            .clamp(0.0, 600.0) as usize;
+        let mut met = vec![0.95; 1440];
+        for m in met
+            .iter_mut()
+            .skip(wake_min)
+            .take(1140usize.saturating_sub(wake_min))
+        {
+            *m = (1.35 + 0.25 * rng.n()).clamp(1.0, 2.6);
+        }
+        let bouts = 2 + (rng.u() * 5.0) as usize;
+        for _ in 0..bouts {
+            let s = wake_min + (rng.u() * 800.0) as usize;
+            let len = 6 + (rng.u() * 22.0) as usize;
+            let lvl = 3.0 + rng.u() * 1.4;
+            for m in met.iter_mut().skip(s).take(len) {
+                *m = lvl + 0.3 * rng.n();
+            }
+        }
+        let mut run = None;
+        if !ill && rng.u() < 0.35 {
+            let s = wake_min + 60 + (rng.u() * 600.0) as usize;
+            let len = 25 + (rng.u() * 30.0) as usize;
+            for m in met.iter_mut().skip(s).take(len) {
+                *m = 8.5 + 0.8 * rng.n();
+            }
+            let start = day as f64 * 86_400.0 + 4.0 * 3600.0 + s as f64 * 60.0;
+            run = Some((start, start + len as f64 * 60.0));
+        }
+        // long sedentary stretch on some days
+        if rng.u() < 0.5 {
+            let s = wake_min + 200 + (rng.u() * 300.0) as usize;
+            for m in met.iter_mut().skip(s).take(70 + (rng.u() * 80.0) as usize) {
+                *m = 1.1;
+            }
+        }
+        let mut basis = vec![0.0; calib::MET_KNOTS.len()];
+        let (mut kcal, mut inactive, mut med, mut high, mut train) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut run_len, mut long) = (0, 0.0);
+        for (i, m) in met.iter().enumerate() {
+            calib::met_basis_add(&mut basis, *m);
+            kcal += (m - 1.0).max(0.0) / 60.0;
+            let awake = i >= wake_min && i < 1140;
+            if awake && *m < 1.5 {
+                inactive += 1.0;
+                run_len += 1;
+                if run_len == 60 {
+                    long += 1.0;
+                }
+            } else {
+                run_len = 0;
+            }
+            if *m >= 6.0 {
+                high += 1.0;
+            } else if *m >= 3.0 {
+                med += 1.0;
+            }
+            if *m >= 3.0 {
+                train += m;
+            }
+        }
+        let noise = 1.0 + 0.04 * rng.n();
+        d.steps = Some((calib::steps_from_basis(&basis, &TRUE_CADENCE) * noise).round());
+        d.active_kcal = Some((TRUE_KCAL * kcal * weight * (1.0 + 0.03 * rng.n())).round());
+        d.total_kcal = Some(d.active_kcal.unwrap_or(0.0) + 1750.0);
+        d.inactive_min = Some(inactive);
+        d.long_inactive = Some(long);
+        d.medium_min = Some(med);
+        d.high_min = Some(high);
+        d.train_met_min = Some(train.round());
+        d.stressed_min = Some(
+            (55.0 + 35.0 * rng.n() + if ill { 40.0 } else { 0.0 })
+                .max(0.0)
+                .round(),
+        );
+        d.restored_min = Some(
+            (80.0 + 35.0 * rng.n() - 0.5 * (d.stressed_min.unwrap_or(55.0) - 55.0))
+                .max(0.0)
+                .round(),
+        );
+        days.push(d);
+        raws.push(Raw {
+            met,
+            hr,
+            bed_start_naive,
+            bed_end_naive,
+            nap: rng.u() < 0.08,
+            run,
+        });
+    }
+
+    // scores, in dependency order
+    apply_truth(&mut days, "sleep", &mut rng);
+    for d in days.iter_mut() {
+        d.target_kcal = Some(450.0);
+    }
+    apply_truth(&mut days, "readiness", &mut rng);
+    for d in days.iter_mut() {
+        let r = d.readiness_score.unwrap_or(75.0);
+        d.target_kcal = Some(((450.0 + 6.0 * (r - 75.0)) / 10.0).round() * 10.0);
+    }
+    for d in days.iter_mut() {
+        d.oura.retain(|k, _| !k.starts_with("readiness"));
+        d.readiness_score = None;
+    }
+    apply_truth(&mut days, "readiness", &mut rng);
+    apply_truth(&mut days, "activity", &mut rng);
+    // resilience from the truth sub-scores
+    let feats = calib::engineer(&days, 8.0);
+    let mut nightly = std::collections::BTreeMap::new();
+    for d in &days {
+        let v: Vec<f64> = [
+            "sleep",
+            "readiness.resting_heart_rate",
+            "readiness.hrv_balance",
+            "readiness.recovery_index",
+        ]
+        .iter()
+        .filter_map(|k| d.oura.get(*k).copied())
+        .collect();
+        if v.len() >= 3 {
+            nightly.insert(d.day, v.iter().sum::<f64>() / v.len() as f64);
+        }
+    }
+    for (d, f) in days.iter_mut().zip(&feats) {
+        let (Some(sr), Some(r14), Some(s14)) = (
+            calib::sleep_recovery_series(&nightly, d.day),
+            f.get("restored14w"),
+            f.get("stressed14w"),
+        ) else {
+            continue;
+        };
+        let a = pw(
+            sr,
+            &[(55.0, 30.0), (70.0, 60.0), (80.0, 80.0), (90.0, 100.0)],
+        )
+        .round();
+        let b = pw(
+            *r14,
+            &[(30.0, 30.0), (70.0, 60.0), (110.0, 85.0), (150.0, 100.0)],
+        )
+        .round();
+        let c = pw(
+            *s14,
+            &[(20.0, 100.0), (50.0, 80.0), (90.0, 55.0), (140.0, 30.0)],
+        )
+        .round();
+        let combined = 0.4 * a + 0.3 * b + 0.3 * c;
+        let level = calib::level_of(combined, &[52.0, 62.0, 72.0, 82.0]);
+        d.oura.insert("resilience.sleep_recovery".into(), a);
+        d.oura.insert("resilience.daytime_recovery".into(), b);
+        d.oura.insert("resilience.stress".into(), c);
+        d.oura.insert("resilience_level".into(), (level + 1) as f64);
+    }
+
+    // write the CSVs ---------------------------------------------------------
+    let contributors = |d: &Day, score: &str| -> String {
+        let m: serde_json::Map<String, serde_json::Value> = d
+            .oura
+            .iter()
+            .filter_map(|(k, v)| {
+                k.strip_prefix(&format!("{score}."))
+                    .map(|c| (c.to_string(), json!(*v as i64)))
+            })
+            .collect();
+        q(&serde_json::Value::Object(m).to_string())
+    };
+    let opt = |v: Option<f64>| v.map(|x| format!("{x}")).unwrap_or_default();
+    let mut sleep_csv = String::from("id;contributors;day;score;timestamp\n");
+    let mut ready_csv = String::from(
+        "id;contributors;day;score;temperature_deviation;temperature_trend_deviation;timestamp\n",
+    );
+    let mut act_csv = String::from("id;class_5_min;score;active_calories;average_met_minutes;contributors;high_activity_met_minutes;high_activity_time;inactivity_alerts;medium_activity_met_minutes;medium_activity_time;met;sedentary_time;steps;target_calories;total_calories;day;timestamp\n");
+    let mut model_csv = String::from("id;average_breath;average_heart_rate;average_hrv;awake_time;bedtime_end;bedtime_start;day;deep_sleep_duration;efficiency;heart_rate;latency;light_sleep_duration;lowest_heart_rate;readiness;rem_sleep_duration;time_in_bed;total_sleep_duration;type\n");
+    let mut stress_csv = String::from("id;day;day_summary;recovery_high;stress_high\n");
+    let mut res_csv = String::from("id;contributors;day;level\n");
+    let mut vo2_csv = String::from("id;day;timestamp;vo2_max\n");
+    let mut work_csv = String::from(
+        "id;activity;calories;day;distance;end_datetime;intensity;label;source;start_datetime\n",
+    );
+    for (i, (d, r)) in days.iter().zip(&raws).enumerate() {
+        let date = ymd(d.day);
+        let ts = iso(d.day as f64 * 86_400.0, tz_hours);
+        if d.oura.contains_key("sleep") {
+            sleep_csv += &format!(
+                "s{i};{};{date};{};{ts}\n",
+                contributors(d, "sleep"),
+                d.oura["sleep"]
+            );
+        }
+        if d.oura.contains_key("readiness") {
+            ready_csv += &format!(
+                "r{i};{};{date};{};{};;{ts}\n",
+                contributors(d, "readiness"),
+                d.oura["readiness"],
+                opt(d.temp_dev)
+            );
+        }
+        let met = json!({ "interval": 60.0, "items": r.met.iter().map(|m| (m * 10.0).round() / 10.0).collect::<Vec<_>>(), "timestamp": iso(d.day as f64 * 86_400.0 + 4.0 * 3600.0, tz_hours) });
+        act_csv += &format!(
+            "a{i};;{};{};;{};{};{};{};{};{};{};{};{};{};{};{date};{ts}\n",
+            d.oura
+                .get("activity")
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            opt(d.active_kcal),
+            contributors(d, "activity"),
+            "",
+            d.high_min.map(|m| m * 60.0).unwrap_or(0.0),
+            opt(d.long_inactive),
+            "",
+            d.medium_min.map(|m| m * 60.0).unwrap_or(0.0),
+            q(&met.to_string()),
+            d.inactive_min.map(|m| m * 60.0).unwrap_or(0.0),
+            opt(d.steps),
+            opt(d.target_kcal),
+            opt(d.total_kcal),
+        );
+        let hr = json!({ "interval": 300.0, "items": r.hr, "timestamp": iso(r.bed_start_naive, tz_hours) });
+        let readiness = json!({ "score": d.readiness_score, "temperature_deviation": d.temp_dev });
+        let s = |m: Option<f64>| m.map(|m| (m * 60.0).to_string()).unwrap_or_default();
+        model_csv += &format!(
+            "m{i};{};{};{};{};{};{};{date};{};{};{};{};{};{};{};{};{};{};long_sleep\n",
+            opt(d.breath.map(|b| (b * 10.0).round() / 10.0)),
+            d.lowest_hr.map(|l| l + 6.0).unwrap_or(0.0),
+            opt(d.avg_hrv),
+            s(d.awake_min),
+            iso(r.bed_end_naive, tz_hours),
+            iso(r.bed_start_naive, tz_hours),
+            s(d.deep_min),
+            opt(d.efficiency),
+            q(&hr.to_string()),
+            s(d.latency_min),
+            s(d.light_min),
+            opt(d.lowest_hr),
+            q(&readiness.to_string()),
+            s(d.rem_min),
+            s(d.in_bed_min),
+            s(d.total_sleep_min),
+        );
+        if r.nap {
+            let nap_start = d.day as f64 * 86_400.0 + 14.5 * 3600.0;
+            model_csv += &format!(
+                "n{i};;;;300;{};{};{date};300;80;;300;900;60;;0;1500;1200;sleep\n",
+                iso(nap_start + 1500.0, tz_hours),
+                iso(nap_start, tz_hours)
+            );
+        }
+        let summary = match (d.stressed_min, d.restored_min) {
+            (Some(s), Some(r)) if s > 100.0 && s > r => "stressful",
+            (Some(s), Some(r)) if r > 110.0 && r > s => "restored",
+            _ => "normal",
+        };
+        stress_csv += &format!(
+            "t{i};{date};{summary};{};{}\n",
+            d.restored_min.unwrap_or(0.0) * 60.0,
+            d.stressed_min.unwrap_or(0.0) * 60.0
+        );
+        if let Some(l) = d.oura.get("resilience_level") {
+            res_csv += &format!(
+                "z{i};{};{date};{}\n",
+                contributors(d, "resilience"),
+                calib::LEVELS[*l as usize - 1].to_ascii_lowercase()
+            );
+        }
+        if i % 30 == 29 {
+            let rhr: Vec<f64> = days[i.saturating_sub(14)..=i]
+                .iter()
+                .filter_map(|x| x.lowest_hr)
+                .collect();
+            let v = 44.0 * 52.0 / (rhr.iter().sum::<f64>() / rhr.len().max(1) as f64);
+            vo2_csv += &format!("v{i};{date};{ts};{:.1}\n", v);
+        }
+        if let Some((s, e)) = r.run {
+            work_csv += &format!(
+                "w{i};running;{:.0};{date};{:.0};{};hard;;autodetected;{}\n",
+                (e - s) / 60.0 * 11.0,
+                (e - s) / 60.0 * 170.0,
+                iso(e, tz_hours),
+                iso(s, tz_hours)
+            );
+        }
+    }
+    let file = std::fs::File::create(path)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, body) in [
+        ("App Data/dailysleep.csv", &sleep_csv),
+        ("App Data/dailyreadiness.csv", &ready_csv),
+        ("App Data/dailyactivity.csv", &act_csv),
+        ("App Data/sleepmodel.csv", &model_csv),
+        ("App Data/dailystress.csv", &stress_csv),
+        ("App Data/dailyresilience.csv", &res_csv),
+        ("App Data/vo2max.csv", &vo2_csv),
+        ("App Data/workout.csv", &work_csv),
+        (
+            "App Data/heartrate.csv",
+            &"id;bpm;source;timestamp\n1;60;awake;2024-01-01T10:00:00+00:00\n".to_string(),
+        ),
+        ("__MACOSX/App Data/._dailysleep.csv", &"junk".to_string()),
+    ] {
+        zip.start_file(name, opts).map_err(std::io::Error::other)?;
+        zip.write_all(body.as_bytes())?;
+    }
+    zip.finish().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history;
+
+    #[test]
+    fn calibration_recovers_a_users_curves_from_an_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("oura.zip");
+        write_export(zip.to_str().unwrap(), 240, 20_000, -6.0, 7).unwrap();
+        let journal = dir.path().join("journal.db");
+        let j = journal.to_str().unwrap();
+        let out = history::import(j, &zip, 78.0, 34.0, -6.0, 1.7e9).unwrap();
+        let imp = &out["import"];
+        assert_eq!(imp["days"], 240, "{imp}");
+        assert!(imp["sleep_scores"].as_u64().unwrap() >= 230, "{imp}");
+        assert!(imp["workouts_added"].as_u64().unwrap() > 40, "{imp}");
+        let cal = history::load_calibration(j);
+        for score in ["sleep", "readiness", "activity"] {
+            let e = &cal.end_to_end[score];
+            assert!(
+                e.mae < e.default_mae,
+                "{score}: calibrated {} vs default {}",
+                e.mae,
+                e.default_mae
+            );
+            assert!(e.mae < 3.0, "{score}: {}", e.mae);
+        }
+        // the per-user steps model beats the generic one
+        let s = cal.steps.as_ref().unwrap();
+        assert!(s.used && s.mape < s.default_mape && s.mape < 8.0, "{s:?}");
+        let k = cal.kcal.as_ref().unwrap();
+        assert!((k.factor - TRUE_KCAL).abs() < 0.05, "{k:?}");
+        let g = cal.goal.as_ref().unwrap();
+        assert!(
+            (g.slope - 6.0).abs() < 1.5 && (g.base - 450.0).abs() < 25.0,
+            "{g:?}"
+        );
+        assert!(cal.vo2.is_some() && cal.stress.is_some() && cal.staging.is_some());
+        let r = cal.resilience.as_ref().unwrap();
+        assert!(r.accuracy > 0.8, "{r:?}");
+        // the recovery tolerance the truth used (4 bpm) is the one picked
+        let ri = &cal.contributors["readiness.recovery_index"];
+        assert_eq!(ri.drivers, vec!["recovery_h_4"]);
+        // re-import is idempotent
+        let again = history::import(j, &zip, 78.0, 34.0, -6.0, 1.7e9).unwrap();
+        assert_eq!(again["import"]["workouts_added"], 0);
+        assert_eq!(history::load_history(j).len(), 240);
+    }
+}

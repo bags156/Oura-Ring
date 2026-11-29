@@ -109,6 +109,17 @@ fun ContributorList(items: List<Contributor>, color: Color) {
     }
 }
 
+/** "Scored on curves calibrated to your Oura history" — opens the calibration screen. */
+@Composable
+fun CalibratedNote(onClick: () -> Unit) {
+    Text(
+        "Scored on curves calibrated to your Oura history ›",
+        style = MaterialTheme.typography.bodySmall,
+        color = Palette.Good,
+        modifier = Modifier.clickable(onClick = onClick).padding(vertical = 8.dp),
+    )
+}
+
 @Composable
 fun Pill(text: String, color: Color = Palette.TextDim, onClick: (() -> Unit)? = null) {
     Text(

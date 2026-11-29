@@ -1,10 +1,15 @@
 package io.github.bags156.oura.data
 
 import android.content.Context
+import android.net.Uri
 import io.github.bags156.oura.core.appViewJson
 import io.github.bags156.oura.core.getProfileJson
 import io.github.bags156.oura.core.journalGetSetting
 import io.github.bags156.oura.core.journalSetSetting
+import io.github.bags156.oura.core.ouraHistoryClear
+import io.github.bags156.oura.core.ouraHistoryStatus
+import io.github.bags156.oura.core.ouraImport
+import io.github.bags156.oura.core.writeDemoExport
 import io.github.bags156.oura.core.setProfileJson
 import io.github.bags156.oura.core.writeDemoData
 import io.github.bags156.oura.ring.KeyVault
@@ -103,6 +108,7 @@ object Repository {
             runCatching {
                 writeDemoData(db, 45u, tzHours())
                 setProfileJson(db, """{"sex":"M","age":34,"height_m":1.8,"weight_kg":80,"ring_size":10}""")
+                importDemoHistory()
             }.onFailure { RingLog.d("data", "demo data failed: ${it.message}") }
         }
         _view.value = null
@@ -117,7 +123,53 @@ object Repository {
 
     suspend fun regenerateDemo() = withContext(Dispatchers.IO) {
         if (!prefs.demoMode) return@withContext
-        runCatching { writeDemoData(dbPath, 45u, tzHours()) }
+        runCatching {
+            writeDemoData(dbPath, 45u, tzHours())
+            importDemoHistory()
+        }
+        refresh()
+    }
+
+    /** Demo mode also gets a synthetic Oura history, so calibration can be explored. */
+    private fun importDemoHistory() {
+        val zip = File(app.cacheDir, "demo_oura_export.zip")
+        writeDemoExport(zip.path, 240u, 46u, tzHours())
+        ouraImport(journalPath, dbPath, zip.path, tzHours())
+        zip.delete()
+    }
+
+    // Oura history import + calibration ----------------------------------------
+
+    /**
+     * Import an Oura data export (ZIP or CSV) picked by the user. It always goes into
+     * the real ring journal, even in demo mode. Returns the report JSON.
+     */
+    suspend fun importOuraExport(uri: Uri): Result<JSONObject> = withContext(Dispatchers.IO) {
+        runCatching {
+            val tmp = File(app.cacheDir, "oura_import_${System.currentTimeMillis()}")
+            try {
+                app.contentResolver.openInputStream(uri)?.use { input ->
+                    tmp.outputStream().use { input.copyTo(it) }
+                } ?: error("Couldn't open the file")
+                JSONObject(ouraImport(realJournalPath, realDbPath, tmp.path, tzHours()))
+            } finally {
+                tmp.delete()
+            }
+        }.also { refresh() }
+    }
+
+    /** Last import + calibration report for the screen's current data (demo or real). */
+    fun historyStatus(): JSONObject = runCatching { JSONObject(ouraHistoryStatus(journalPath)) }.getOrDefault(JSONObject())
+
+    suspend fun clearHistory() = withContext(Dispatchers.IO) {
+        runCatching { ouraHistoryClear(journalPath) }
+        refresh()
+    }
+
+    /** A VO₂max from a lab test or another device; anchors the estimate from today. */
+    suspend fun setManualVo2(vo2: Double?) = withContext(Dispatchers.IO) {
+        val day = java.time.LocalDate.now().toEpochDay()
+        journalSetSetting(journalPath, "vo2max_manual", if (vo2 == null) "" else JSONObject().put("vo2", vo2).put("day", day).toString())
         refresh()
     }
 

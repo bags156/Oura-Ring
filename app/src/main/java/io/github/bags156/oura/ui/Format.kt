@@ -102,6 +102,8 @@ object Fmt {
         "count" -> int(value)
         "score" -> int(value)
         "share" -> if (value == null) "—" else "${(value * 100).roundToInt()}% of days"
+        "days7" -> if (value == null) "—" else "${value.roundToInt()} of 7 days"
+        "ratio" -> if (value == null) "—" else "${(value * 100).roundToInt()}% of usual"
         "met_min" -> int(value, " MET-min")
         "hour" -> hourOfDay(value?.let { if (it < 0) it + 24 else it })
         else -> one(value)

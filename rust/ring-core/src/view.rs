@@ -21,6 +21,8 @@ use std::path::Path;
 use oura_summary::ring_time::RingClock;
 use serde_json::{json, Value};
 
+use crate::calib::{self, Day};
+use crate::history;
 use crate::journal;
 
 // ── small helpers ────────────────────────────────────────────────────────────
@@ -56,17 +58,11 @@ fn median(v: &[f64]) -> Option<f64> {
     let mut s = v.to_vec();
     s.sort_by(|a, b| a.total_cmp(b));
     let n = s.len();
-    Some(if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 })
-}
-
-fn percentile(v: &[f64], p: f64) -> Option<f64> {
-    if v.is_empty() {
-        return None;
-    }
-    let mut s = v.to_vec();
-    s.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((s.len() - 1) as f64 * p).round() as usize;
-    Some(s[idx.min(s.len() - 1)])
+    Some(if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        (s[n / 2 - 1] + s[n / 2]) / 2.0
+    })
 }
 
 fn round1(x: f64) -> f64 {
@@ -132,11 +128,22 @@ struct Contributor {
     value: Option<f64>,
     unit: &'static str,
     note: String,
+    /// scored on your calibrated curve (from your Oura history)
+    calibrated: bool,
 }
 
 impl Contributor {
     fn new(key: &'static str, label: &'static str, weight: f64, unit: &'static str) -> Self {
-        Self { key, label, weight, score: None, value: None, unit, note: String::new() }
+        Self {
+            key,
+            label,
+            weight,
+            score: None,
+            value: None,
+            unit,
+            note: String::new(),
+            calibrated: false,
+        }
     }
     fn set(mut self, score: Option<f64>, value: Option<f64>) -> Self {
         self.score = score.map(|s| s.clamp(0.0, 100.0).round());
@@ -156,6 +163,7 @@ impl Contributor {
             "value": self.value.map(|v| (v * 100.0).round() / 100.0),
             "unit": self.unit,
             "note": self.note,
+            "calibrated": self.calibrated,
         })
     }
 }
@@ -210,7 +218,11 @@ fn load_met_minutes(
         return out;
     };
     let Ok(rows) = st.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
     }) else {
         return out;
     };
@@ -219,8 +231,12 @@ fn load_met_minutes(
         if !plausible(t0, now) || t0 < since_unix {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&js) else { continue };
-        let Some(mets) = v["met"].as_array() else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&js) else {
+            continue;
+        };
+        let Some(mets) = v["met"].as_array() else {
+            continue;
+        };
         // Same placement as oura-summary's activity aggregation: one sample a minute
         // forward from the packet stamp.
         for (i, m) in mets.iter().enumerate() {
@@ -265,7 +281,11 @@ fn load_beats_named(
         return out;
     };
     let Ok(rows) = st.query_map([name], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
     }) else {
         return out;
     };
@@ -274,19 +294,73 @@ fn load_beats_named(
         if !plausible(t, now) || t < since_unix {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&js) else { continue };
-        let Some(ibi) = v["ibi_ms"].as_array() else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&js) else {
+            continue;
+        };
+        let Some(ibi) = v["ibi_ms"].as_array() else {
+            continue;
+        };
         // green IBIs carry a per-beat quality flag (1 = good); amplitude IBIs don't
         let quality = v["quality"].as_array();
         let beats: Vec<f64> = ibi
             .iter()
             .enumerate()
-            .filter(|(k, _)| quality.map_or(true, |q| q.get(*k).and_then(|x| x.as_i64()) == Some(1)))
+            .filter(|(k, _)| {
+                quality.map_or(true, |q| q.get(*k).and_then(|x| x.as_i64()) == Some(1))
+            })
             .filter_map(|(_, i)| i.as_f64())
             .filter(|i| (300.0..=2000.0).contains(i))
             .collect();
         if beats.len() >= 3 {
             out.push((t, beats));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// Finger temperature during the day (`temp_event`): `(unix, median °C)` per packet.
+fn load_temps(
+    conn: &rusqlite::Connection,
+    clock: &RingClock,
+    now: f64,
+    since_unix: f64,
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let Ok(mut st) = conn.prepare(
+        "SELECT ring_timestamp, captured_unix, decoded_json FROM events
+         WHERE name = 'temp_event' AND decoded_json IS NOT NULL",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) else {
+        return out;
+    };
+    for (ds, cu, js) in rows.flatten() {
+        let t = clock.unix_s(ds, cu);
+        if !plausible(t, now) || t < since_unix {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&js) else {
+            continue;
+        };
+        let temps: Vec<f64> = v["temps_c"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_f64())
+                    .filter(|c| (20.0..=40.0).contains(c))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(m) = median(&temps) {
+            out.push((t, m));
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -321,9 +395,8 @@ struct NightRec {
     staged: bool,
     // filled later
     score: Option<f64>,
-    contributors: Vec<Contributor>,
     temp_dev: Option<f64>,
-    recovery_h: Option<f64>,
+    recovery_h: [Option<f64>; 4],
 }
 
 fn f(v: &Value) -> Option<f64> {
@@ -332,10 +405,16 @@ fn f(v: &Value) -> Option<f64> {
 
 fn parse_nights(summary: &Value) -> Vec<NightRec> {
     let mut out = Vec::new();
-    let Some(nights) = summary["nights"].as_array() else { return out };
+    let Some(nights) = summary["nights"].as_array() else {
+        return out;
+    };
     for (idx, n) in nights.iter().enumerate() {
-        let (Some(start), Some(end)) = (f(&n["start_unix"]), f(&n["end_unix"])) else { continue };
-        let Some(wake_ymd) = n["wake_ymd"].as_str() else { continue };
+        let (Some(start), Some(end)) = (f(&n["start_unix"]), f(&n["end_unix"])) else {
+            continue;
+        };
+        let Some(wake_ymd) = n["wake_ymd"].as_str() else {
+            continue;
+        };
         let in_bed_min = (end - start) / 60.0;
         if in_bed_min < 20.0 {
             continue;
@@ -347,10 +426,20 @@ fn parse_nights(summary: &Value) -> Vec<NightRec> {
         let staged = n["staging_complete"].as_bool().unwrap_or(false) && !stages.is_empty();
         let count = |code: i64| stages.iter().filter(|&&c| c == code).count() as f64 * 0.5;
         let (deep, light, rem, awake) = if staged {
-            (Some(count(1)), Some(count(2)), Some(count(3)), Some(count(4)))
+            (
+                Some(count(1)),
+                Some(count(2)),
+                Some(count(3)),
+                Some(count(4)),
+            )
         } else {
             let pct = |k: &str| f(&n[k]).map(|p| p / 100.0 * in_bed_min);
-            (pct("deep_pct"), pct("light_pct"), pct("rem_pct"), pct("wake_pct"))
+            (
+                pct("deep_pct"),
+                pct("light_pct"),
+                pct("rem_pct"),
+                pct("wake_pct"),
+            )
         };
         let m = &n["metrics"];
         let total = f(&m["asleep_min"]).or_else(|| match (deep, light, rem) {
@@ -366,7 +455,7 @@ fn parse_nights(summary: &Value) -> Vec<NightRec> {
                     .collect()
             })
             .unwrap_or_default();
-        out.push(NightRec {
+        let mut rec = NightRec {
             idx,
             wake_ymd: wake_ymd.to_string(),
             start_unix: start,
@@ -390,91 +479,14 @@ fn parse_nights(summary: &Value) -> Vec<NightRec> {
             hr_t,
             staged,
             ..Default::default()
-        });
+        };
+        for (i, tol) in calib::RECOVERY_TOLS.iter().enumerate() {
+            rec.recovery_h[i] = calib::recovery_hours(&rec.hr_t, end, *tol);
+        }
+        out.push(rec);
     }
     out.sort_by(|a, b| a.end_unix.total_cmp(&b.end_unix));
     out
-}
-
-/// Hours between the overnight (smoothed) heart-rate minimum and waking — Oura's
-/// Recovery Index input: the earlier your heart rate bottoms out, the better.
-fn recovery_hours(n: &NightRec) -> Option<f64> {
-    if n.hr_t.len() < 8 {
-        return None;
-    }
-    let w = 2usize;
-    let vals: Vec<f64> = n.hr_t.iter().map(|p| p.1).collect();
-    let sm: Vec<f64> = (0..vals.len())
-        .map(|i| {
-            let lo = i.saturating_sub(w);
-            let hi = (i + w + 1).min(vals.len());
-            median(&vals[lo..hi]).unwrap_or(vals[i])
-        })
-        .collect();
-    let (imin, _) = sm
-        .iter()
-        .enumerate()
-        .min_by(|a, b| a.1.total_cmp(b.1))?;
-    Some(((n.end_unix - n.hr_t[imin].0) / 3600.0).max(0.0))
-}
-
-/// Oura-style Sleep score: Total sleep 35, Restfulness 15, Efficiency 10, REM 10,
-/// Deep 10, Latency 10, Timing 10 (weights recovered by open_oura, R²≈0.999).
-fn score_sleep(n: &NightRec, prior_midpoints: &[f64], tz: f64) -> (Option<f64>, Vec<Contributor>) {
-    let total_h = n.total_min.map(|m| m / 60.0);
-    let mid_unix = (n.start_unix + n.end_unix) / 2.0;
-    let mut mid_h = local_hour(mid_unix, tz);
-    if mid_h > 15.0 {
-        mid_h -= 24.0; // evening midpoints are negative hours "before midnight"
-    }
-    let timing = {
-        let dist = (mid_h - 3.0).abs();
-        let base = curve(dist, &[(0.0, 100.0), (1.0, 100.0), (2.0, 85.0), (3.0, 65.0), (4.0, 45.0), (6.0, 15.0)]);
-        let reg_penalty = mean(prior_midpoints)
-            .map(|m| (15.0 * ((mid_h - m).abs() - 0.5).max(0.0)).min(15.0))
-            .unwrap_or(0.0);
-        base - reg_penalty
-    };
-    let restfulness = n.waso_min.map(|waso| {
-        let base = curve(waso, &[(0.0, 100.0), (10.0, 97.0), (20.0, 90.0), (40.0, 75.0), (60.0, 55.0), (120.0, 20.0)]);
-        let wakes = n.awakenings.unwrap_or(0.0);
-        base - 3.0 * (wakes - 2.0).max(0.0)
-    });
-    let cs = vec![
-        Contributor::new("total_sleep", "Total sleep", 35.0, "min").set(
-            total_h.map(|h| curve(h, &[(0.0, 0.0), (4.0, 20.0), (5.0, 45.0), (6.0, 70.0), (7.0, 90.0), (7.5, 97.0), (8.0, 100.0), (9.5, 100.0), (11.0, 85.0)])),
-            n.total_min,
-        ),
-        Contributor::new("efficiency", "Efficiency", 10.0, "pct").set(
-            n.efficiency.map(|e| curve(e, &[(60.0, 0.0), (70.0, 25.0), (80.0, 60.0), (85.0, 80.0), (90.0, 92.0), (95.0, 100.0)])),
-            n.efficiency,
-        ),
-        Contributor::new("restfulness", "Restfulness", 15.0, "min")
-            .set(restfulness, n.waso_min)
-            .note(n.awakenings.map(|a| format!("{a:.0} awakenings")).unwrap_or_default()),
-        Contributor::new("rem", "REM sleep", 10.0, "min").set(
-            n.rem_min.map(|m| curve(m, &[(0.0, 0.0), (30.0, 30.0), (60.0, 60.0), (90.0, 85.0), (105.0, 95.0), (120.0, 100.0)])),
-            n.rem_min,
-        ),
-        Contributor::new("deep", "Deep sleep", 10.0, "min").set(
-            n.deep_min.map(|m| curve(m, &[(0.0, 0.0), (20.0, 25.0), (40.0, 55.0), (60.0, 80.0), (75.0, 92.0), (90.0, 100.0)])),
-            n.deep_min,
-        ),
-        Contributor::new("latency", "Latency", 10.0, "min").set(
-            n.latency_min.map(|m| curve(m, &[(0.0, 70.0), (5.0, 85.0), (10.0, 100.0), (20.0, 100.0), (30.0, 85.0), (45.0, 60.0), (60.0, 40.0), (90.0, 15.0)])),
-            n.latency_min,
-        ),
-        Contributor::new("timing", "Timing", 10.0, "hour").set(Some(timing), Some(mid_h)),
-    ];
-    // Without a hypnogram only duration/timing are real; don't pretend otherwise.
-    if !n.staged {
-        let partial: Vec<Contributor> = cs
-            .into_iter()
-            .map(|c| if matches!(c.key, "total_sleep" | "timing" | "efficiency") { c } else { c.set(None, None) })
-            .collect();
-        return (None, partial);
-    }
-    (combine(&cs), cs)
 }
 
 // ── activity ─────────────────────────────────────────────────────────────────
@@ -488,7 +500,6 @@ struct ActivityDay {
     high_min: f64,
     long_inactive: u32,
     met_minutes: f64,
-    training_min: f64,
     met_15: Vec<Option<f64>>,
     steps: Option<f64>,
     active_kcal: Option<f64>,
@@ -496,16 +507,37 @@ struct ActivityDay {
     distance_m: Option<f64>,
 }
 
-fn activity_days(met: &MetMinutes, sleep_windows: &[(f64, f64)], tz: f64, summary: &Value) -> BTreeMap<i64, ActivityDay> {
+#[allow(clippy::too_many_arguments)]
+fn activity_days(
+    met: &MetMinutes,
+    sleep_windows: &[(f64, f64)],
+    tz: f64,
+    summary: &Value,
+    weight_kg: f64,
+    height_m: Option<f64>,
+    cadence: &[f64],
+    kcal_factor: f64,
+) -> BTreeMap<i64, ActivityDay> {
     let asleep_local: Vec<(i64, i64)> = sleep_windows
         .iter()
-        .map(|(s, e)| (((s + tz * 3600.0) / 60.0) as i64, ((e + tz * 3600.0) / 60.0) as i64))
+        .map(|(s, e)| {
+            (
+                ((s + tz * 3600.0) / 60.0) as i64,
+                ((e + tz * 3600.0) / 60.0) as i64,
+            )
+        })
         .collect();
-    let is_asleep = |minute: i64| asleep_local.iter().any(|(s, e)| minute >= *s && minute < *e);
+    let is_asleep = |minute: i64| {
+        asleep_local
+            .iter()
+            .any(|(s, e)| minute >= *s && minute < *e)
+    };
     let mut days: BTreeMap<i64, ActivityDay> = BTreeMap::new();
     let mut run: HashMap<i64, (u32, u32)> = HashMap::new(); // day -> (current run, long runs)
     let mut last_minute: Option<i64> = None;
     let mut sums: HashMap<i64, ([f64; 96], [u32; 96])> = HashMap::new();
+    let mut basis: HashMap<i64, Vec<f64>> = HashMap::new();
+    let mut met_kcal: HashMap<i64, f64> = HashMap::new();
     for (&minute, &m) in met {
         let day = minute.div_euclid(1440);
         let mod_min = minute.rem_euclid(1440);
@@ -513,8 +545,15 @@ fn activity_days(met: &MetMinutes, sleep_windows: &[(f64, f64)], tz: f64, summar
         let e = sums.entry(day).or_insert(([0.0; 96], [0; 96]));
         e.0[(mod_min / 15) as usize] += m;
         e.1[(mod_min / 15) as usize] += 1;
+        calib::met_basis_add(
+            basis
+                .entry(day)
+                .or_insert_with(|| vec![0.0; calib::MET_KNOTS.len()]),
+            m,
+        );
+        *met_kcal.entry(day).or_insert(0.0) += (m - 1.0).max(0.0) / 60.0;
         let r = run.entry(day).or_insert((0, 0));
-        if last_minute.map_or(true, |l| minute - l > 2) {
+        if last_minute.is_none_or(|l| minute - l > 2) {
             r.0 = 0; // a data gap breaks an inactivity run
         }
         last_minute = Some(minute);
@@ -542,22 +581,43 @@ fn activity_days(met: &MetMinutes, sleep_windows: &[(f64, f64)], tz: f64, summar
                 d.high_min += 1.0;
             }
             if m >= 3.0 {
-                d.training_min += 1.0;
                 d.met_minutes += m;
             }
         }
     }
+    // resting energy: the summary's (Schofield BMR from your profile)
+    let bmr = median(
+        &summary["activity_daily"]
+            .as_object()
+            .map(|o| {
+                o.values()
+                    .filter_map(|a| Some(f(&a["total_kcal"])? - f(&a["active_kcal"])?))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    let stride = height_m
+        .filter(|h| (1.2..=2.3).contains(h))
+        .map(|h| h * 0.415)
+        .unwrap_or(0.762);
     for (day, d) in days.iter_mut() {
         d.long_inactive = run.get(day).map(|r| r.1).unwrap_or(0);
         if let Some((s, c)) = sums.get(day) {
-            d.met_15 = (0..96).map(|i| (c[i] > 0).then(|| round1(s[i] / c[i] as f64))).collect();
+            d.met_15 = (0..96)
+                .map(|i| (c[i] > 0).then(|| round1(s[i] / c[i] as f64)))
+                .collect();
         }
-        let key = ymd_of_day(*day);
-        let a = &summary["activity_daily"][&key];
-        d.steps = f(&a["steps"]);
-        d.active_kcal = f(&a["active_kcal"]);
-        d.total_kcal = f(&a["total_kcal"]);
-        d.distance_m = f(&a["distance_m"]);
+        let steps = basis
+            .get(day)
+            .map(|b| (calib::steps_from_basis(b, cadence) / 10.0).round() * 10.0);
+        let active = met_kcal.get(day).map(|k| k * weight_kg * kcal_factor);
+        d.steps = steps;
+        d.active_kcal = active;
+        d.total_kcal = match (bmr, active) {
+            (Some(b), Some(a)) => Some(b + a),
+            _ => None,
+        };
+        d.distance_m = steps.map(|s| s * stride);
     }
     days
 }
@@ -574,6 +634,28 @@ struct StressDay {
     timeline: Vec<Option<&'static str>>,
 }
 
+impl StressDay {
+    /// Oura's rule (white paper): the most prominent level labels the day if at
+    /// least 25 % of the captured readings fall in it; an even split of stressed and
+    /// restored is a normal day.
+    fn summary(&self) -> &'static str {
+        let total = self.stressed + self.engaged + self.relaxed + self.restored;
+        if total < 60.0 {
+            return "Normal";
+        }
+        let (s, r) = (self.stressed / total, self.restored / total);
+        if (s - r).abs() < 0.05 {
+            "Normal"
+        } else if s >= 0.25 && s > r {
+            "Stressful"
+        } else if r >= 0.25 && r > s {
+            "Restored"
+        } else {
+            "Normal"
+        }
+    }
+}
+
 fn rmssd(beats: &[f64]) -> Option<f64> {
     if beats.len() < 3 {
         return None;
@@ -582,78 +664,196 @@ fn rmssd(beats: &[f64]) -> Option<f64> {
     Some((d.iter().sum::<f64>() / d.len() as f64).sqrt())
 }
 
+/// Robust z-score against `base` (median / scaled MAD with a floor).
+fn robust_z(x: f64, base: &[f64], floor: f64) -> Option<f64> {
+    let m = median(base)?;
+    let dev: Vec<f64> = base.iter().map(|v| (v - m).abs()).collect();
+    let mad = (median(&dev)? * 1.4826).max(floor);
+    Some((x - m) / mad)
+}
+
+struct StressOut {
+    days: BTreeMap<i64, StressDay>,
+    available: bool,
+    calibrated: bool,
+    baseline_days: usize,
+}
+
+/// Daytime stress, following Oura's published design: 15-minute readings while
+/// awake, worn and still; heart rate, HRV (RMSSD) and finger temperature compared
+/// with your own rolling baseline (≥ 5 days, updated daily); Stressed / Restored
+/// are significant deviations, Engaged / Relaxed the neutral band. With an Oura
+/// history, the thresholds are set so your typical day matches the stressed /
+/// restored minutes Oura used to report for you.
 fn stress_days(
     beats: &BeatPackets,
     met: &MetMinutes,
+    temps: &[(f64, f64)],
     sleep_windows: &[(f64, f64)],
     tz: f64,
-) -> (BTreeMap<i64, StressDay>, bool) {
-    // 15-minute sedentary awake buckets: (local quarter index) -> beats
-    let mut buckets: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
-    let mut rmssds: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+    target: Option<&calib::StressTarget>,
+) -> StressOut {
+    let awake = |t: f64| {
+        !sleep_windows
+            .iter()
+            .any(|(s, e)| t >= *s - 600.0 && t <= *e + 600.0)
+    };
+    let mut buckets: BTreeMap<i64, (Vec<f64>, Vec<f64>, Vec<f64>)> = BTreeMap::new();
     for (t, b) in beats {
-        if sleep_windows.iter().any(|(s, e)| *t >= *s - 600.0 && *t <= *e + 600.0) {
+        if !awake(*t) {
             continue;
         }
         let q = ((t + tz * 3600.0) / 900.0).floor() as i64;
-        buckets.entry(q).or_default().extend(b.iter().copied());
+        let e = buckets.entry(q).or_default();
+        e.0.extend(b.iter().copied());
         if let Some(r) = rmssd(b) {
-            rmssds.entry(q).or_default().push(r);
+            e.1.push(r);
         }
     }
-    let mut feats: Vec<(i64, f64, f64)> = Vec::new(); // (quarter, hr, rmssd)
-    for (q, b) in &buckets {
-        let mets: Vec<f64> = (0..15).filter_map(|i| met.get(&(q * 15 + i)).copied()).collect();
+    for (t, c) in temps {
+        let q = ((t + tz * 3600.0) / 900.0).floor() as i64;
+        if let Some(e) = buckets.get_mut(&q) {
+            e.2.push(*c);
+        }
+    }
+    // (quarter, hr, ln rmssd, temp)
+    let mut feats: Vec<(i64, f64, f64, Option<f64>)> = Vec::new();
+    for (q, (b, r, tc)) in &buckets {
+        let mets: Vec<f64> = (0..15)
+            .filter_map(|i| met.get(&(q * 15 + i)).copied())
+            .collect();
         if mean(&mets).is_some_and(|m| m > 1.8) {
             continue; // moving: not a stress reading
         }
-        let (Some(ibi), Some(r)) = (median(b), rmssds.get(q).and_then(|v| median(v))) else { continue };
-        feats.push((*q, 60_000.0 / ibi, r));
-    }
-    let available = feats.len() >= 40;
-    let mut out: BTreeMap<i64, StressDay> = BTreeMap::new();
-    if !available {
-        return (out, false);
-    }
-    for (i, (q, hr, rm)) in feats.iter().enumerate() {
-        // personal baseline: the previous ~14 days of sedentary readings (causal);
-        // early on, everything seen so far.
-        let lo = feats.partition_point(|x| x.0 < q - 14 * 96);
-        let window = &feats[lo..i.max(lo + 1).min(feats.len())];
-        let window = if window.len() < 40 { &feats[..feats.len().min(200)] } else { window };
-        let hrs: Vec<f64> = window.iter().map(|x| x.1).collect();
-        let rms: Vec<f64> = window.iter().map(|x| x.2).collect();
-        let (Some(h50), Some(h75), Some(h90), Some(h25)) =
-            (percentile(&hrs, 0.5), percentile(&hrs, 0.75), percentile(&hrs, 0.9), percentile(&hrs, 0.25))
-        else {
+        let (Some(ibi), Some(rm)) = (median(b), median(r)) else {
             continue;
         };
-        let (Some(r25), Some(r50)) = (percentile(&rms, 0.25), percentile(&rms, 0.5)) else { continue };
-        let class = if (*hr >= h75 && *rm <= r25) || *hr >= h90 * 1.03 {
-            "stressed"
-        } else if *hr <= h25 && *rm >= r50 {
-            "restored"
-        } else if *hr > h50 {
-            "engaged"
-        } else {
-            "relaxed"
-        };
-        let day = q.div_euclid(96);
-        let d = out.entry(day).or_insert_with(|| StressDay { timeline: vec![None; 96], ..Default::default() });
-        d.timeline[q.rem_euclid(96) as usize] = Some(class);
-        match class {
-            "stressed" => d.stressed += 15.0,
-            "restored" => d.restored += 15.0,
-            "engaged" => d.engaged += 15.0,
-            _ => d.relaxed += 15.0,
+        if rm <= 0.0 {
+            continue;
+        }
+        feats.push((*q, 60_000.0 / ibi, rm.ln(), median(tc)));
+    }
+    let mut out = StressOut {
+        days: BTreeMap::new(),
+        available: false,
+        calibrated: false,
+        baseline_days: 0,
+    };
+    if feats.len() < 40 {
+        return out;
+    }
+    // per-day index values, against the previous 14 days (≥ 5 days of readings)
+    let by_day: BTreeMap<i64, Vec<usize>> =
+        feats
+            .iter()
+            .enumerate()
+            .fold(BTreeMap::new(), |mut m, (i, x)| {
+                m.entry(x.0.div_euclid(96)).or_insert_with(Vec::new).push(i);
+                m
+            });
+    out.baseline_days = by_day.len();
+    let mut indexed: BTreeMap<i64, Vec<(i64, f64)>> = BTreeMap::new();
+    for (&day, idxs) in &by_day {
+        let base: Vec<&(i64, f64, f64, Option<f64>)> = by_day
+            .range(day - 14..day)
+            .flat_map(|(_, v)| v.iter().map(|&i| &feats[i]))
+            .collect();
+        let base_days = by_day.range(day - 14..day).count();
+        if base_days < 5 || base.len() < 40 {
+            continue;
+        }
+        let hrs: Vec<f64> = base.iter().map(|x| x.1).collect();
+        let rms: Vec<f64> = base.iter().map(|x| x.2).collect();
+        let tcs: Vec<f64> = base.iter().filter_map(|x| x.3).collect();
+        for &i in idxs {
+            let (q, hr, rm, tc) = feats[i];
+            let (Some(zh), Some(zr)) = (robust_z(hr, &hrs, 1.0), robust_z(rm, &rms, 0.05)) else {
+                continue;
+            };
+            // cooler fingers (vasoconstriction) read as more stressed
+            let zt = tc
+                .filter(|_| tcs.len() >= 40)
+                .and_then(|t| robust_z(t, &tcs, 0.1));
+            let idx = match zt {
+                Some(zt) => 0.45 * zh - 0.45 * zr - 0.10 * zt,
+                None => 0.5 * zh - 0.5 * zr,
+            };
+            indexed.entry(day).or_default().push((q, idx));
         }
     }
-    (out, true)
+    if indexed.is_empty() {
+        return out;
+    }
+    out.available = true;
+    // thresholds: ±0.9 (≈ the outer fifth of a normal day), or matched to your Oura history
+    let (mut t_s, mut t_r) = (0.9, 0.9);
+    if let Some(tg) = target {
+        if indexed.len() >= 7 {
+            let median_minutes = |t: f64, stressed: bool| -> f64 {
+                let per_day: Vec<f64> = indexed
+                    .values()
+                    .map(|v| {
+                        v.iter()
+                            .filter(|(_, x)| if stressed { *x >= t } else { *x <= -t })
+                            .count() as f64
+                            * 15.0
+                    })
+                    .collect();
+                median(&per_day).unwrap_or(0.0)
+            };
+            let solve = |want: f64, stressed: bool| -> f64 {
+                let (mut lo, mut hi) = (0.2, 3.0);
+                for _ in 0..30 {
+                    let mid = (lo + hi) / 2.0;
+                    if median_minutes(mid, stressed) > want {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                (lo + hi) / 2.0
+            };
+            t_s = solve(tg.stressed_min, true);
+            t_r = solve(tg.restored_min, false);
+            out.calibrated = true;
+        }
+    }
+    for (day, v) in indexed {
+        let d = out.days.entry(day).or_insert_with(|| StressDay {
+            timeline: vec![None; 96],
+            ..Default::default()
+        });
+        for (q, x) in v {
+            let class = if x >= t_s {
+                "stressed"
+            } else if x <= -t_r {
+                "restored"
+            } else if x > 0.0 {
+                "engaged"
+            } else {
+                "relaxed"
+            };
+            d.timeline[q.rem_euclid(96) as usize] = Some(class);
+            match class {
+                "stressed" => d.stressed += 15.0,
+                "restored" => d.restored += 15.0,
+                "engaged" => d.engaged += 15.0,
+                _ => d.relaxed += 15.0,
+            }
+        }
+    }
+    out
 }
 
 // ── detected activities ──────────────────────────────────────────────────────
 
-fn detect_activities(met: &MetMinutes, since_minute: i64, tz: f64, weight_kg: f64) -> Vec<Value> {
+fn detect_activities(
+    met: &MetMinutes,
+    since_minute: i64,
+    tz: f64,
+    weight_kg: f64,
+    kcal_factor: f64,
+) -> Vec<Value> {
     let mut out = Vec::new();
     let mut cur: Option<(i64, i64, Vec<f64>)> = None;
     let flush = |c: Option<(i64, i64, Vec<f64>)>, out: &mut Vec<Value>| {
@@ -669,7 +869,7 @@ fn detect_activities(met: &MetMinutes, since_minute: i64, tz: f64, weight_kg: f6
                     "duration_min": dur,
                     "avg_met": round1(avg),
                     "intensity": if avg >= 6.0 { "vigorous" } else { "moderate" },
-                    "kcal": (mets.iter().map(|m| (m - 1.0).max(0.0)).sum::<f64>() * weight_kg / 60.0).round(),
+                    "kcal": (mets.iter().map(|m| (m - 1.0).max(0.0)).sum::<f64>() * weight_kg * kcal_factor / 60.0).round(),
                 }));
             }
         }
@@ -692,6 +892,67 @@ fn detect_activities(met: &MetMinutes, since_minute: i64, tz: f64, weight_kg: f6
     }
     flush(cur.take(), &mut out);
     out
+}
+
+// ── scoring with (calibrated) contributor curves ─────────────────────────────
+
+/// `(value, unit, note)` shown next to a contributor.
+type Display = (Option<f64>, &'static str, String);
+
+fn score_from(
+    cal: &calib::Calibration,
+    score: &str,
+    feats: &calib::Feats,
+    display: impl Fn(&str) -> Display,
+) -> (Option<f64>, Vec<Contributor>, bool) {
+    let mut cs = Vec::new();
+    let mut any = cal.weights.get(score).is_some_and(|w| w.used);
+    for s in calib::specs_for(score) {
+        let (sub, used) = cal.sub(score, s.key, feats);
+        any |= used;
+        let (value, unit, note) = display(s.key);
+        let mut c = Contributor::new(s.key, s.label, cal.weight(score, s.key, s.weight), unit)
+            .set(sub, value)
+            .note(note);
+        c.calibrated = used;
+        cs.push(c);
+    }
+    (combine(&cs), cs, any)
+}
+
+/// The recovery-index feature calibration chose (default: stabilised within 2 bpm).
+fn recovery_driver(cal: &calib::Calibration) -> usize {
+    cal.contributors
+        .get("readiness.recovery_index")
+        .filter(|c| c.used)
+        .and_then(|c| c.drivers.first())
+        .and_then(|d| d.rsplit('_').next())
+        .and_then(|t| t.parse::<f64>().ok())
+        .and_then(|t| calib::RECOVERY_TOLS.iter().position(|x| *x == t))
+        .unwrap_or(1)
+}
+
+fn training_driver(cal: &calib::Calibration) -> &'static str {
+    match cal
+        .contributors
+        .get("activity.training_frequency")
+        .filter(|c| c.used)
+        .and_then(|c| c.drivers.first())
+        .map(|s| s.as_str())
+    {
+        Some("train_days7_15") => "train_days7_15",
+        Some("train_days7_45") => "train_days7_45",
+        _ => "train_days7_30",
+    }
+}
+
+fn local_bed_h(unix: f64, tz: f64) -> f64 {
+    let h = local_hour(unix, tz);
+    if h < 12.0 {
+        h + 24.0
+    } else {
+        h
+    }
 }
 
 // ── assembly ─────────────────────────────────────────────────────────────────
@@ -719,6 +980,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     let since = now - 120.0 * 86_400.0;
     let met = load_met_minutes(&conn, &clock, tz, now, since);
     let beats = load_day_beats(&conn, &clock, now, now - 45.0 * 86_400.0);
+    let temps = load_temps(&conn, &clock, now, now - 45.0 * 86_400.0);
     // battery readings the app stores on each connection (the ring's own debug_data
     // battery log feeds the summary's history; merge both)
     let app_battery: Vec<(f64, f64)> = conn
@@ -730,18 +992,28 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         .unwrap_or_default();
     drop(conn);
 
+    let cal = history::load_calibration(journal_path);
+    let imported = history::load_history(journal_path);
+
     let profile = &summary["profile"];
     let weight = f(&profile["weight_kg"]).unwrap_or(75.0);
     let age = f(&profile["age"]).unwrap_or(40.0);
-    let female = profile["sex"].as_str().map(|s| s.eq_ignore_ascii_case("f")).unwrap_or(false);
+    let height = f(&profile["height_m"]);
+    let female = profile["sex"]
+        .as_str()
+        .map(|s| s.eq_ignore_ascii_case("f"))
+        .unwrap_or(false);
+    let need_h = f(&summary["sleep_debt"]["need_h"]).unwrap_or_else(|| history::sleep_need_h(age));
 
     // journal
     let workouts = journal::workouts(journal_path).unwrap_or_default();
     let tags = journal::tags(journal_path).unwrap_or_default();
     let rests = journal::rest_periods(journal_path).unwrap_or_default();
     let dismissed = journal::dismissed(journal_path).unwrap_or_default();
-    let base_goal: f64 = journal::get_setting(journal_path, "activity_goal_kcal")
-        .and_then(|s| s.parse().ok())
+    let user_goal: Option<f64> =
+        journal::get_setting(journal_path, "activity_goal_kcal").and_then(|s| s.parse().ok());
+    let base_goal = user_goal
+        .or(cal.goal.as_ref().map(|g| (g.base / 10.0).round() * 10.0))
         .unwrap_or(450.0);
     let step_goal: f64 = journal::get_setting(journal_path, "step_goal")
         .and_then(|s| s.parse().ok())
@@ -749,7 +1021,23 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     let in_rest = |unix: f64| {
         rests
             .iter()
-            .any(|(s, e)| unix >= *s as f64 && e.map_or(true, |e| unix < e as f64))
+            .any(|(s, e)| unix >= *s as f64 && e.is_none_or(|e| unix < e as f64))
+    };
+    // Oura raises your target on high-readiness days and lowers it on low ones;
+    // with an import, by exactly as much as it used to for you.
+    let goal_for = |readiness: Option<f64>| -> f64 {
+        let g = match (user_goal, &cal.goal) {
+            (None, Some(g)) if g.n >= 14 => g.base + g.slope * (readiness.unwrap_or(75.0) - 75.0),
+            _ => {
+                let adj = match readiness {
+                    Some(s) if s >= 85.0 => 1.15,
+                    Some(s) if s < 70.0 => 0.75,
+                    _ => 1.0,
+                };
+                base_goal * adj
+            }
+        };
+        (g.clamp(100.0, 2000.0) / 10.0).round() * 10.0
     };
 
     // nights → main night per wake date, naps
@@ -760,205 +1048,289 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     }
     let mut main_of: BTreeMap<String, usize> = BTreeMap::new();
     for (ymd, idxs) in &by_wake {
-        if let Some(&best) = idxs.iter().max_by(|&&a, &&b| nights[a].in_bed_min.total_cmp(&nights[b].in_bed_min)) {
+        if let Some(&best) = idxs
+            .iter()
+            .max_by(|&&a, &&b| nights[a].in_bed_min.total_cmp(&nights[b].in_bed_min))
+        {
             if nights[best].in_bed_min >= 150.0 {
                 main_of.insert(ymd.clone(), best);
             }
         }
     }
-    // sleep scores + temperature deviation + recovery index, causally
-    let mains: Vec<usize> = main_of.values().copied().collect::<Vec<_>>();
+    let mains: Vec<usize> = main_of.values().copied().collect();
     let mut mains_sorted = mains.clone();
     mains_sorted.sort_by(|&a, &b| nights[a].end_unix.total_cmp(&nights[b].end_unix));
+    // temperature deviation against your own prior nights
     for (k, &i) in mains_sorted.iter().enumerate() {
-        let prior: Vec<usize> = mains_sorted[..k].to_vec();
-        let mids: Vec<f64> = prior
+        let temps: Vec<f64> = mains_sorted[..k]
             .iter()
             .rev()
-            .take(7)
-            .map(|&j| {
-                let mut h = local_hour((nights[j].start_unix + nights[j].end_unix) / 2.0, tz);
-                if h > 15.0 {
-                    h -= 24.0;
-                }
-                h
-            })
+            .take(30)
+            .filter_map(|&j| nights[j].skin_temp)
             .collect();
-        let (score, cs) = score_sleep(&nights[i], &mids, tz);
-        let temps: Vec<f64> = prior.iter().rev().take(30).filter_map(|&j| nights[j].skin_temp).collect();
-        let temp_dev = match (nights[i].skin_temp, median(&temps)) {
+        nights[i].temp_dev = match (nights[i].skin_temp, median(&temps)) {
             (Some(t), Some(b)) if temps.len() >= 3 => Some(round1(t - b) + 0.0),
             _ => None,
         };
-        let rec = recovery_hours(&nights[i]);
-        let n = &mut nights[i];
-        n.score = score;
-        n.contributors = cs;
-        n.temp_dev = temp_dev;
-        n.recovery_h = rec;
     }
-    // naps get a duration-only score
-    for i in 0..nights.len() {
-        if !mains.contains(&i) {
-            let (_, cs) = score_sleep(&nights[i], &[], tz);
-            nights[i].contributors = cs;
-        }
-    }
-
-    // activity + stress, by local calendar day
-    let sleep_windows: Vec<(f64, f64)> = nights.iter().map(|n| (n.start_unix, n.end_unix)).collect();
-    let act = activity_days(&met, &sleep_windows, tz, &summary);
-    let (stress, stress_available) = stress_days(&beats, &met, &sleep_windows, tz);
-
-    // the set of days to show
-    let today = local_day(now, tz);
-    let mut day_set: HashSet<i64> = act.keys().copied().collect();
-    for ymd in by_wake.keys() {
-        if let Some(d) = day_of_ymd(ymd) {
-            day_set.insert(d);
-        }
-    }
-    if !day_set.is_empty() {
-        day_set.insert(today);
-    }
-    let mut all_days: Vec<i64> = day_set.into_iter().filter(|d| *d <= today).collect();
-    all_days.sort();
-
-    let need_h = f(&summary["sleep_debt"]["need_h"]).unwrap_or(8.0);
-    let sleep_total_by_day: HashMap<i64, f64> = by_wake
+    let main_by_day: BTreeMap<i64, usize> = main_of
         .iter()
-        .filter_map(|(ymd, idxs)| {
-            let d = day_of_ymd(ymd)?;
-            let total: f64 = idxs.iter().filter_map(|&i| nights[i].total_min.or(Some(nights[i].in_bed_min * 0.9))).sum();
-            Some((d, total))
-        })
+        .filter_map(|(ymd, &i)| Some((day_of_ymd(ymd)?, i)))
         .collect();
 
-    // readiness per day (needs previous-day activity) ------------------------
-    let mut readiness: BTreeMap<i64, (Option<f64>, Vec<Contributor>, bool)> = BTreeMap::new();
-    let main_by_day: BTreeMap<i64, usize> =
-        main_of.iter().filter_map(|(ymd, &i)| Some((day_of_ymd(ymd)?, i))).collect();
+    // activity + stress, by local calendar day
+    let sleep_windows: Vec<(f64, f64)> =
+        nights.iter().map(|n| (n.start_unix, n.end_unix)).collect();
+    let act = activity_days(
+        &met,
+        &sleep_windows,
+        tz,
+        &summary,
+        weight,
+        height,
+        &cal.cadence(),
+        cal.kcal_factor(),
+    );
+    let stress_out = stress_days(
+        &beats,
+        &met,
+        &temps,
+        &sleep_windows,
+        tz,
+        cal.stress.as_ref(),
+    );
+    let stress = &stress_out.days;
+
+    // one Day record per date: this app's measurements, preceded by your imported
+    // Oura history (which matures every baseline from the first night)
+    let staged_deep: Vec<f64> = mains
+        .iter()
+        .filter(|&&i| nights[i].staged)
+        .filter_map(|&i| nights[i].deep_min)
+        .collect();
+    let staged_rem: Vec<f64> = mains
+        .iter()
+        .filter(|&&i| nights[i].staged)
+        .filter_map(|&i| nights[i].rem_min)
+        .collect();
+    let aligned = |x: Option<f64>, ours: &[f64], deep: bool| -> Option<f64> {
+        let x = x?;
+        Some(match &cal.staging {
+            Some(s) => calib::align(x, ours, if deep { &s.deep } else { &s.rem }),
+            None => x,
+        })
+    };
+    let mut own: BTreeMap<i64, Day> = BTreeMap::new();
     for (&day, &i) in &main_by_day {
-        let prior: Vec<&NightRec> = main_by_day
-            .range(..day)
-            .rev()
-            .map(|(_, &j)| &nights[j])
-            .collect();
         let n = &nights[i];
-        let rhr_hist: Vec<f64> = prior.iter().take(30).filter_map(|p| p.lowest_hr).collect();
-        let rhr_c = Contributor::new("resting_hr", "Resting heart rate", 17.0, "bpm").set(
-            match (n.lowest_hr, mean(&rhr_hist)) {
-                (Some(r), Some(b)) if rhr_hist.len() >= 3 => Some(curve(r - b, &[(-5.0, 100.0), (0.0, 95.0), (2.0, 85.0), (4.0, 70.0), (6.0, 55.0), (10.0, 30.0)])),
-                (Some(_), _) => Some(85.0),
-                _ => None,
-            },
-            n.lowest_hr,
-        );
-        let hrv_recent: Vec<f64> = std::iter::once(n.hrv).chain(prior.iter().take(13).map(|p| p.hrv)).flatten().collect();
-        let hrv_base: Vec<f64> = prior.iter().skip(13).take(76).filter_map(|p| p.hrv).collect();
-        let hrv_base = if hrv_base.len() >= 5 { hrv_base } else { prior.iter().take(60).filter_map(|p| p.hrv).collect() };
-        let hrv_c = Contributor::new("hrv_balance", "HRV balance", 15.0, "ms").set(
-            match (mean(&hrv_recent), mean(&hrv_base)) {
-                (Some(r), Some(b)) if hrv_base.len() >= 5 && b > 0.0 => {
-                    Some(curve((r - b) / b * 100.0, &[(-30.0, 20.0), (-20.0, 45.0), (-10.0, 70.0), (-5.0, 85.0), (0.0, 95.0), (5.0, 100.0)]))
-                }
-                (Some(_), _) => Some(85.0),
-                _ => None,
-            },
-            n.hrv,
-        );
-        let temp_c = Contributor::new("body_temperature", "Body temperature", 13.0, "c_delta").set(
-            n.temp_dev.map(|d| curve(d.abs(), &[(0.0, 100.0), (0.2, 95.0), (0.4, 80.0), (0.6, 60.0), (1.0, 30.0), (1.5, 10.0)])),
-            n.temp_dev,
-        );
-        let prev_night_c = Contributor::new("previous_night", "Previous night", 15.0, "score").set(
-            n.score.map(|s| curve(s, &[(40.0, 20.0), (60.0, 55.0), (70.0, 70.0), (80.0, 85.0), (88.0, 100.0)])),
-            n.score,
-        );
-        let window: Vec<f64> = (day - 13..=day).filter_map(|d| sleep_total_by_day.get(&d).copied()).collect();
-        let balance_c = Contributor::new("sleep_balance", "Sleep balance", 12.0, "min").set(
-            (window.len() >= 3).then(|| {
-                let ratio = mean(&window).unwrap_or(0.0) / (need_h * 60.0);
-                curve(ratio, &[(0.7, 25.0), (0.8, 50.0), (0.88, 72.0), (0.95, 90.0), (1.0, 100.0)])
-            }),
-            mean(&window),
-        );
-        let prev_act = act.get(&(day - 1)).and_then(|a| a.active_kcal);
-        let prev_act_c = Contributor::new("previous_day_activity", "Previous day activity", 10.0, "kcal").set(
-            prev_act.map(|k| curve(k / base_goal, &[(0.0, 40.0), (0.5, 75.0), (0.9, 95.0), (1.0, 100.0), (1.6, 100.0), (2.2, 75.0), (3.0, 50.0)])),
-            prev_act,
-        );
-        let recovery_c = Contributor::new("recovery_index", "Recovery index", 10.0, "h").set(
-            n.recovery_h.map(|h| curve(h, &[(0.0, 20.0), (1.0, 45.0), (2.0, 70.0), (3.0, 88.0), (4.0, 100.0)])),
-            n.recovery_h,
-        );
-        let recent7: Vec<f64> = (day - 7..day).filter_map(|d| act.get(&d).and_then(|a| a.active_kcal)).collect();
-        let base30: Vec<f64> = (day - 30..day - 7).filter_map(|d| act.get(&d).and_then(|a| a.active_kcal)).collect();
-        let act_bal_c = Contributor::new("activity_balance", "Activity balance", 7.0, "kcal").set(
-            match (mean(&recent7), mean(&base30)) {
-                (Some(r), Some(b)) if recent7.len() >= 4 && base30.len() >= 5 && b > 0.0 => {
-                    Some(curve(r / b, &[(0.4, 40.0), (0.7, 75.0), (0.9, 95.0), (1.1, 100.0), (1.5, 85.0), (2.0, 60.0)]))
-                }
-                (Some(r), _) if recent7.len() >= 4 => Some(curve(r / base_goal, &[(0.3, 50.0), (0.7, 80.0), (1.0, 100.0), (2.0, 85.0)])),
-                _ => None,
-            },
-            mean(&recent7),
-        );
-        let cs = vec![rhr_c, prev_night_c, hrv_c, temp_c, balance_c, prev_act_c, recovery_c, act_bal_c];
-        let provisional = prior.len() < 14;
-        readiness.insert(day, (combine(&cs), cs, provisional));
+        let d = own.entry(day).or_insert_with(|| Day {
+            day,
+            ..Default::default()
+        });
+        d.total_sleep_min = n.total_min;
+        d.efficiency = n.efficiency;
+        d.in_bed_min = Some(n.in_bed_min);
+        d.bed_start_h = Some(local_bed_h(n.start_unix, tz));
+        d.bed_end_h = Some(local_hour(n.end_unix, tz));
+        d.lowest_hr = n.lowest_hr;
+        d.avg_hrv = n.hrv;
+        d.temp_dev = n.temp_dev;
+        d.breath = n.breath;
+        d.recovery_h = n.recovery_h;
+        if n.staged {
+            d.rem_min = aligned(n.rem_min, &staged_rem, false);
+            d.deep_min = aligned(n.deep_min, &staged_deep, true);
+            d.light_min = n.light_min;
+            d.latency_min = n.latency_min;
+            d.awake_min = n.awake_min;
+            d.waso_min = n.waso_min;
+            d.awakenings = n.awakenings;
+        }
+    }
+    for (&day, a) in &act {
+        let d = own.entry(day).or_insert_with(|| Day {
+            day,
+            ..Default::default()
+        });
+        d.active_kcal = a.active_kcal;
+        d.steps = a.steps;
+        d.inactive_min = Some(a.inactive_min);
+        d.long_inactive = Some(a.long_inactive as f64);
+        d.medium_min = Some(a.medium_min);
+        d.high_min = Some(a.high_min);
+        d.train_met_min = Some(a.met_minutes);
+    }
+    for (&day, s) in stress {
+        let d = own.entry(day).or_insert_with(|| Day {
+            day,
+            ..Default::default()
+        });
+        d.stressed_min = Some(s.stressed);
+        d.restored_min = Some(s.restored);
+    }
+    let first_own = own.keys().next().copied();
+    let mut all: BTreeMap<i64, Day> = imported
+        .into_iter()
+        .filter(|d| first_own.is_none_or(|f0| d.day < f0))
+        .map(|d| (d.day, d))
+        .collect();
+    let imported_days: Vec<i64> = all.keys().copied().collect();
+    all.extend(own);
+    let mut days_vec: Vec<Day> = all.into_values().collect();
+    let pos: HashMap<i64, usize> = days_vec
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.day, i))
+        .collect();
+
+    // sleep scores -------------------------------------------------------------
+    let feats = calib::engineer(&days_vec, need_h);
+    let mut sleep_scores: BTreeMap<i64, (Option<f64>, Vec<Contributor>, bool)> = BTreeMap::new();
+    for (&day, &i) in &main_by_day {
+        let fe = &feats[pos[&day]];
+        let n = &nights[i];
+        let d = &days_vec[pos[&day]];
+        let oura_scale = |raw: Option<f64>, adj: Option<f64>| match (raw, adj) {
+            (Some(r), Some(a)) if (a - r).abs() >= 5.0 => {
+                format!("≈{} min on Oura's scale", a.round())
+            }
+            _ => String::new(),
+        };
+        let (score, mut cs, calibrated) = score_from(&cal, "sleep", fe, |k| match k {
+            "total_sleep" => (n.total_min, "min", String::new()),
+            "efficiency" => (n.efficiency, "pct", String::new()),
+            "restfulness" => (
+                n.waso_min,
+                "min",
+                n.awakenings
+                    .map(|a| format!("{a:.0} awakenings"))
+                    .unwrap_or_default(),
+            ),
+            "rem_sleep" => (n.rem_min, "min", oura_scale(n.rem_min, d.rem_min)),
+            "deep_sleep" => (n.deep_min, "min", oura_scale(n.deep_min, d.deep_min)),
+            "latency" => (n.latency_min, "min", String::new()),
+            _ => (fe.get("mid_h").copied(), "hour", "midpoint".into()),
+        });
+        // without a hypnogram only duration / efficiency / timing are real
+        let score = if n.staged {
+            score
+        } else {
+            cs = cs
+                .into_iter()
+                .map(|c| {
+                    if matches!(c.key, "total_sleep" | "timing" | "efficiency") {
+                        c
+                    } else {
+                        c.set(None, None)
+                    }
+                })
+                .collect();
+            None
+        };
+        sleep_scores.insert(day, (score, cs, calibrated));
+    }
+    for (&day, (score, _, _)) in &sleep_scores {
+        days_vec[pos[&day]].sleep_score = *score;
+        nights[main_by_day[&day]].score = *score;
     }
 
-    // activity score per day ------------------------------------------------
-    let goal_for = |day: i64| -> f64 {
-        let r = readiness.get(&day).and_then(|r| r.0);
-        let adj = match r {
-            Some(s) if s >= 85.0 => 1.15,
-            Some(s) if s < 70.0 => 0.75,
-            _ => 1.0,
-        };
-        (base_goal * adj / 10.0).round() * 10.0
-    };
-    let mut activity_scores: BTreeMap<i64, (Option<f64>, Vec<Contributor>, f64)> = BTreeMap::new();
+    // readiness ---------------------------------------------------------------
+    // Previous-day activity needs the previous day's goal, which depends on that
+    // day's readiness: score once with neutral goals, set goals, score again.
+    let rec_k = recovery_driver(&cal);
+    for &day in act.keys() {
+        days_vec[pos[&day]].target_kcal = Some(goal_for(None));
+    }
+    let mut readiness: BTreeMap<i64, (Option<f64>, Vec<Contributor>, bool, bool)> = BTreeMap::new();
+    for _pass in 0..2 {
+        let feats = calib::engineer(&days_vec, need_h);
+        readiness.clear();
+        for (&day, &i) in &main_by_day {
+            let fe = &feats[pos[&day]];
+            let n = &nights[i];
+            let prior_nights = days_vec[..pos[&day]]
+                .iter()
+                .filter(|d| d.lowest_hr.is_some())
+                .count();
+            let g = |k: &str| fe.get(k).copied();
+            let prev_kcal = pos.get(&(day - 1)).and_then(|&j| days_vec[j].active_kcal);
+            let (score, cs, calibrated) = score_from(&cal, "readiness", fe, |k| match k {
+                "resting_heart_rate" => (
+                    n.lowest_hr,
+                    "bpm",
+                    g("rhr_delta")
+                        .map(|d| format!("{:+.0} bpm vs your average", d))
+                        .unwrap_or_default(),
+                ),
+                "previous_night" => (n.score, "score", String::new()),
+                "hrv_balance" => (
+                    n.hrv,
+                    "ms",
+                    g("hrv_bal_pct")
+                        .map(|p| format!("2-week trend {:+.0}% vs 3 months", p))
+                        .unwrap_or_default(),
+                ),
+                "body_temperature" => (n.temp_dev, "c_delta", String::new()),
+                "sleep_balance" => (
+                    g("sleep_bal_h").map(|h| h * 60.0),
+                    "min",
+                    "2-week average".into(),
+                ),
+                "previous_day_activity" => (prev_kcal, "kcal", String::new()),
+                "recovery_index" => (
+                    n.recovery_h[rec_k],
+                    "h",
+                    "after your heart rate stabilised".into(),
+                ),
+                "activity_balance" => (g("act_bal_ratio"), "ratio", "2 weeks vs 2 months".into()),
+                _ => (
+                    g("regularity_h").map(|h| h * 60.0),
+                    "min",
+                    "typical shift in bed/wake times".into(),
+                ),
+            });
+            readiness.insert(day, (score, cs, prior_nights < 14, calibrated));
+        }
+        for (&day, (score, ..)) in &readiness {
+            days_vec[pos[&day]].readiness_score = *score;
+        }
+        for &day in act.keys() {
+            let r = readiness.get(&day).and_then(|r| r.0);
+            days_vec[pos[&day]].target_kcal = Some(goal_for(r));
+        }
+    }
+
+    // activity score ------------------------------------------------------------
+    let feats = calib::engineer(&days_vec, need_h);
+    let train_key = training_driver(&cal);
+    let mut activity_scores: BTreeMap<i64, (Option<f64>, Vec<Contributor>, f64, bool)> =
+        BTreeMap::new();
     for (&day, a) in &act {
-        let goal = goal_for(day);
-        let week: Vec<i64> = (day - 6..=day).collect();
-        let met_goal = week
-            .iter()
-            .filter_map(|d| act.get(d).and_then(|a| a.active_kcal).map(|k| (k >= goal_for(*d)) as u8 as f64))
-            .collect::<Vec<_>>();
-        let freq = week.iter().filter(|d| act.get(d).is_some_and(|a| a.medium_min + a.high_min >= 20.0)).count() as f64;
-        let volume: f64 = week.iter().filter_map(|d| act.get(d).map(|a| a.met_minutes)).sum();
-        let easy = (day - 6..day)
-            .filter(|d| act.get(d).and_then(|a| a.active_kcal).is_some_and(|k| k < goal_for(*d) * 0.6))
-            .count() as f64;
-        let hard_yesterday = act.get(&(day - 1)).and_then(|a| a.active_kcal).is_some_and(|k| k > goal_for(day - 1) * 2.0);
-        let enough_wear = a.worn_min >= 180.0;
-        let cs = vec![
-            Contributor::new("stay_active", "Stay active", 15.0, "min").set(
-                enough_wear.then(|| curve(a.inactive_min / 60.0, &[(0.0, 100.0), (5.0, 100.0), (7.0, 85.0), (9.0, 65.0), (11.0, 40.0), (14.0, 15.0)])),
-                Some(a.inactive_min),
+        let mut fe = feats[pos[&day]].clone();
+        if a.worn_min < 180.0 {
+            fe.remove("inactive_h");
+            fe.remove("long_inactive");
+        }
+        let goal = days_vec[pos[&day]].target_kcal.unwrap_or(base_goal);
+        let g = |k: &str| fe.get(k).copied();
+        let (score, cs, calibrated) = score_from(&cal, "activity", &fe, |k| match k {
+            "stay_active" => (
+                g("inactive_h").map(|h| h * 60.0),
+                "min",
+                "inactive time".into(),
             ),
-            Contributor::new("move_every_hour", "Move every hour", 30.0, "count").set(
-                enough_wear.then(|| curve(a.long_inactive as f64, &[(0.0, 100.0), (1.0, 85.0), (2.0, 70.0), (3.0, 55.0), (5.0, 30.0), (8.0, 10.0)])),
-                Some(a.long_inactive as f64),
+            "move_every_hour" => (
+                g("long_inactive"),
+                "count",
+                "hour-long inactive stretches".into(),
             ),
-            Contributor::new("meet_daily_targets", "Meet daily targets", 22.0, "share").set(
-                (!met_goal.is_empty()).then(|| curve(mean(&met_goal).unwrap_or(0.0), &[(0.0, 10.0), (0.3, 45.0), (0.5, 70.0), (0.7, 90.0), (0.85, 100.0)])),
-                mean(&met_goal),
-            ),
-            Contributor::new("training_frequency", "Training frequency", 10.0, "count")
-                .set(Some(curve(freq, &[(0.0, 15.0), (1.0, 45.0), (2.0, 75.0), (3.0, 95.0), (4.0, 100.0)])), Some(freq)),
-            Contributor::new("training_volume", "Training volume", 13.0, "met_min")
-                .set(Some(curve(volume, &[(0.0, 10.0), (500.0, 45.0), (1000.0, 70.0), (1500.0, 88.0), (2000.0, 100.0)])), Some(volume)),
-            Contributor::new("recovery_time", "Recovery time", 10.0, "count").set(
-                Some(if hard_yesterday && a.active_kcal.unwrap_or(0.0) > goal * 1.5 { 50.0 } else { curve(easy, &[(0.0, 60.0), (1.0, 90.0), (2.0, 100.0)]) }),
-                Some(easy),
-            ),
-        ];
+            "meet_daily_targets" => (g("target_days7"), "days7", String::new()),
+            "training_frequency" => (g(train_key), "days7", String::new()),
+            "training_volume" => (g("volume7"), "met_min", "past 7 days".into()),
+            _ => (g("easy_days7"), "count", "easy days this week".into()),
+        });
         let rest = in_rest(((day * 86_400) as f64) - tz * 3600.0 + 43_200.0);
-        let score = if rest { None } else { combine(&cs) };
-        activity_scores.insert(day, (score, cs, goal));
+        activity_scores.insert(day, (if rest { None } else { score }, cs, goal, calibrated));
     }
 
     // per-day hourly heart rate
@@ -976,26 +1348,58 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         }
     }
 
+    // the set of days to show
+    let today = local_day(now, tz);
+    let mut day_set: HashSet<i64> = act.keys().copied().collect();
+    for ymd in by_wake.keys() {
+        if let Some(d) = day_of_ymd(ymd) {
+            day_set.insert(d);
+        }
+    }
+    if !day_set.is_empty() {
+        day_set.insert(today);
+    }
+    let mut all_days: Vec<i64> = day_set.into_iter().filter(|d| *d <= today).collect();
+    all_days.sort();
+    let sleep_total_by_day: HashMap<i64, f64> = by_wake
+        .iter()
+        .filter_map(|(ymd, idxs)| {
+            let d = day_of_ymd(ymd)?;
+            let total: f64 = idxs
+                .iter()
+                .filter_map(|&i| nights[i].total_min.or(Some(nights[i].in_bed_min * 0.9)))
+                .sum();
+            Some((d, total))
+        })
+        .collect();
+
     // assemble days, newest first
     let mut days_json = Vec::new();
     for &day in all_days.iter().rev().take(opts.max_days.max(1)) {
         let ymd = ymd_of_day(day);
         let detailed = today - day <= 45;
+        let rest = in_rest(((day * 86_400) as f64) - tz * 3600.0 + 43_200.0);
         let sleep = main_by_day.get(&day).map(|&i| {
             let n = &nights[i];
             let src = &summary["nights"][n.idx];
-            let naps: Vec<Value> = by_wake
-                .get(&ymd)
-                .map(|idxs| {
-                    idxs.iter()
+            let (score, cs, calibrated) =
+                sleep_scores
+                    .get(&day)
+                    .cloned()
+                    .unwrap_or((None, vec![], false));
+            let naps: Vec<Value> =
+                by_wake
+                    .get(&ymd)
+                    .map(|idxs| {
+                        idxs.iter()
                         .filter(|&&j| j != i)
                         .map(|&j| json!({
                             "start_unix": nights[j].start_unix, "end_unix": nights[j].end_unix,
                             "total_min": nights[j].total_min.map(f64::round),
                         }))
                         .collect()
-                })
-                .unwrap_or_default();
+                    })
+                    .unwrap_or_default();
             let series = |k: &str| -> Value {
                 if !detailed {
                     return json!([]);
@@ -1003,9 +1407,10 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
                 src["series_t"][k].clone()
             };
             json!({
-                "score": n.score,
-                "label": n.score.map(|s| label_score(s, "sleep")),
-                "contributors": contributors_json(&n.contributors),
+                "score": score,
+                "label": score.map(|s| label_score(s, "sleep")),
+                "calibrated": calibrated,
+                "contributors": contributors_json(&cs),
                 "start_unix": n.start_unix,
                 "end_unix": n.end_unix,
                 "in_bed_min": n.in_bed_min.round(),
@@ -1026,7 +1431,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
                 "spo2": n.spo2,
                 "skin_temp": n.skin_temp,
                 "temp_dev": n.temp_dev,
-                "recovery_h": n.recovery_h.map(round1),
+                "recovery_h": n.recovery_h[rec_k].map(round1),
                 "staged": n.staged,
                 "staging_source": src["staging_source"],
                 "stages_5min": src["stages_5min"],
@@ -1040,28 +1445,35 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
                 "naps": naps,
             })
         });
-        let readiness_json = readiness.get(&day).map(|(score, cs, provisional)| {
-            let rest = in_rest(((day * 86_400) as f64) - tz * 3600.0 + 43_200.0);
-            json!({
-                "score": score,
-                "label": score.map(|s| label_score(s, "readiness")),
-                "provisional": provisional,
-                "rest_mode": rest,
-                "contributors": contributors_json(cs),
-            })
-        });
+        let readiness_json = readiness
+            .get(&day)
+            .map(|(score, cs, provisional, calibrated)| {
+                json!({
+                    "score": score,
+                    "label": score.map(|s| label_score(s, "readiness")),
+                    "provisional": provisional,
+                    "calibrated": calibrated,
+                    "rest_mode": rest,
+                    "contributors": contributors_json(cs),
+                })
+            });
         let activity_json = act.get(&day).map(|a| {
-            let (score, cs, goal) = activity_scores.get(&day).cloned().unwrap_or((None, vec![], base_goal));
-            let rest = in_rest(((day * 86_400) as f64) - tz * 3600.0 + 43_200.0);
+            let (score, cs, goal, calibrated) =
+                activity_scores
+                    .get(&day)
+                    .cloned()
+                    .unwrap_or((None, vec![], base_goal, false));
             json!({
                 "score": score,
                 "label": score.map(|s| label_score(s, "activity")),
+                "calibrated": calibrated,
                 "rest_mode": rest,
                 "contributors": contributors_json(&cs),
                 "goal_kcal": goal,
                 "goal_pct": a.active_kcal.map(|k| (k / goal * 100.0).round()),
                 "step_goal": step_goal,
                 "steps": a.steps.map(f64::round),
+                "steps_calibrated": cal.steps.as_ref().is_some_and(|s| s.used),
                 "active_kcal": a.active_kcal.map(f64::round),
                 "total_kcal": a.total_kcal.map(f64::round),
                 "distance_m": a.distance_m.map(f64::round),
@@ -1076,17 +1488,12 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
             })
         });
         let stress_json = stress.get(&day).map(|s| {
-            let summary_label = if s.stressed >= 90.0 && s.stressed > s.restored * 1.5 {
-                "Stressful"
-            } else if s.restored >= 60.0 && s.restored >= s.stressed {
-                "Restored"
-            } else {
-                "Normal"
-            };
             json!({
                 "stressed_min": s.stressed, "engaged_min": s.engaged,
                 "relaxed_min": s.relaxed, "restored_min": s.restored,
-                "summary": summary_label, "timeline": s.timeline,
+                "summary": s.summary(), "timeline": s.timeline,
+                // Oura shows the day's label in the evening
+                "summary_final": day < today || local_hour(now, tz) >= 18.0,
             })
         });
         let day_start = (day * 86_400) as f64 - tz * 3600.0;
@@ -1098,7 +1505,11 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
             .collect();
         let day_tags: Vec<Value> = tags
             .iter()
-            .filter(|t| t["unix"].as_f64().is_some_and(|u| u >= day_start && u < day_end))
+            .filter(|t| {
+                t["unix"]
+                    .as_f64()
+                    .is_some_and(|u| u >= day_start && u < day_end)
+            })
             .cloned()
             .collect();
         days_json.push(json!({
@@ -1114,88 +1525,226 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         }));
     }
 
-    // trends (oldest → newest)
+    // trends (oldest → newest): your imported Oura history (last year), then this app
     let mut trends: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    let mut push = |k: &'static str, ymd: &str, v: Option<f64>| {
+        if let Some(v) = v.filter(|x| x.is_finite()) {
+            trends
+                .entry(k)
+                .or_default()
+                .push(json!([ymd, (v * 10.0).round() / 10.0]));
+        }
+    };
+    for &day in imported_days.iter().filter(|d| **d > today - 365) {
+        let d = &days_vec[pos[&day]];
+        let ymd = ymd_of_day(day);
+        let o = |k: &str| d.oura.get(k).copied();
+        push("readiness", &ymd, o("readiness"));
+        push("activity", &ymd, o("activity"));
+        push("sleep", &ymd, o("sleep"));
+        push("rhr", &ymd, d.lowest_hr);
+        push("hrv", &ymd, d.avg_hrv);
+        push("temp_dev", &ymd, d.temp_dev);
+        push("breath", &ymd, d.breath);
+        push("total_sleep_min", &ymd, d.total_sleep_min);
+        push("deep_min", &ymd, d.deep_min);
+        push("rem_min", &ymd, d.rem_min);
+        push("efficiency", &ymd, d.efficiency);
+        push("bedtime_h", &ymd, d.bed_start_h);
+        push("steps", &ymd, d.steps);
+        push("active_kcal", &ymd, d.active_kcal);
+        push("inactive_min", &ymd, d.inactive_min);
+        push("stressed_min", &ymd, d.stressed_min);
+        push("restored_min", &ymd, d.restored_min);
+    }
     for &day in &all_days {
         let ymd = ymd_of_day(day);
-        let mut push = |k: &'static str, v: Option<f64>| {
-            if let Some(v) = v.filter(|x| x.is_finite()) {
-                trends.entry(k).or_default().push(json!([ymd, (v * 10.0).round() / 10.0]));
-            }
-        };
-        push("readiness", readiness.get(&day).and_then(|r| r.0));
-        push("activity", activity_scores.get(&day).and_then(|a| a.0));
+        push("readiness", &ymd, readiness.get(&day).and_then(|r| r.0));
+        push(
+            "activity",
+            &ymd,
+            activity_scores.get(&day).and_then(|a| a.0),
+        );
         if let Some(&i) = main_by_day.get(&day) {
             let n = &nights[i];
-            push("sleep", n.score);
-            push("rhr", n.lowest_hr);
-            push("hrv", n.hrv);
-            push("temp_dev", n.temp_dev);
-            push("spo2", n.spo2);
-            push("breath", n.breath);
-            push("total_sleep_min", sleep_total_by_day.get(&day).copied());
-            push("deep_min", n.deep_min);
-            push("rem_min", n.rem_min);
-            push("efficiency", n.efficiency);
-            push("bedtime_h", {
-                let mut h = local_hour(n.start_unix, tz);
-                if h < 15.0 {
-                    h += 24.0;
-                }
-                Some(h)
-            });
+            push("sleep", &ymd, n.score);
+            push("rhr", &ymd, n.lowest_hr);
+            push("hrv", &ymd, n.hrv);
+            push("temp_dev", &ymd, n.temp_dev);
+            push("spo2", &ymd, n.spo2);
+            push("breath", &ymd, n.breath);
+            push(
+                "total_sleep_min",
+                &ymd,
+                sleep_total_by_day.get(&day).copied(),
+            );
+            push("deep_min", &ymd, n.deep_min);
+            push("rem_min", &ymd, n.rem_min);
+            push("efficiency", &ymd, n.efficiency);
+            push("bedtime_h", &ymd, Some(local_bed_h(n.start_unix, tz)));
         }
         if let Some(a) = act.get(&day) {
-            push("steps", a.steps);
-            push("active_kcal", a.active_kcal);
-            push("inactive_min", Some(a.inactive_min));
+            push("steps", &ymd, a.steps);
+            push("active_kcal", &ymd, a.active_kcal);
+            push("inactive_min", &ymd, Some(a.inactive_min));
         }
         if let Some(s) = stress.get(&day) {
-            push("stressed_min", Some(s.stressed));
-            push("restored_min", Some(s.restored));
+            push("stressed_min", &ymd, Some(s.stressed));
+            push("restored_min", &ymd, Some(s.restored));
         }
     }
 
-    // resilience (14 days)
+    // resilience (white paper: Sleep recovery, Daytime recovery, Stress; 14-day
+    // recency-weighted; ≥ 5 days of each) ---------------------------------------
     let resilience = {
-        let days14: Vec<i64> = (today - 13..=today).collect();
-        let sleep_rec: Vec<f64> = days14
-            .iter()
-            .filter_map(|d| readiness.get(d))
-            .filter_map(|(_, cs, _)| {
-                let v: Vec<f64> = cs.iter().filter(|c| matches!(c.key, "resting_hr" | "hrv_balance" | "previous_night")).filter_map(|c| c.score).collect();
-                mean(&v)
-            })
-            .collect();
-        let restored: Vec<f64> = days14.iter().filter_map(|d| stress.get(d)).map(|s| s.restored).collect();
-        let stressed: Vec<f64> = days14.iter().filter_map(|d| stress.get(d)).map(|s| s.stressed).collect();
-        if sleep_rec.len() >= 5 {
-            let sr = mean(&sleep_rec).unwrap_or(0.0);
-            let dr = mean(&restored).map(|m| curve(m, &[(0.0, 20.0), (30.0, 50.0), (60.0, 75.0), (120.0, 100.0)]));
-            let sl = mean(&stressed).map(|m| curve(m, &[(0.0, 100.0), (60.0, 80.0), (120.0, 60.0), (240.0, 30.0), (360.0, 10.0)]));
-            let combined = match (dr, sl) {
-                (Some(dr), Some(sl)) => 0.45 * sr + 0.25 * dr + 0.30 * sl,
-                _ => sr,
-            };
-            let level = if combined >= 85.0 {
-                "Exceptional"
-            } else if combined >= 75.0 {
-                "Strong"
-            } else if combined >= 63.0 {
-                "Solid"
-            } else if combined >= 50.0 {
-                "Adequate"
-            } else {
-                "Limited"
-            };
-            json!({
-                "available": true, "level": level, "score": combined.round(),
-                "sleep_recovery": sr.round(), "daytime_recovery": dr.map(f64::round),
-                "stress_load": sl.map(f64::round), "days": sleep_rec.len(),
-            })
-        } else {
-            json!({ "available": false, "days": sleep_rec.len() })
+        let mut nightly: BTreeMap<i64, f64> = BTreeMap::new();
+        for d in &days_vec {
+            if d.imported {
+                let v: Vec<f64> = [
+                    "sleep",
+                    "readiness.resting_heart_rate",
+                    "readiness.hrv_balance",
+                    "readiness.recovery_index",
+                ]
+                .iter()
+                .filter_map(|k| d.oura.get(*k).copied())
+                .collect();
+                if v.len() >= 3 {
+                    nightly.insert(d.day, mean(&v).unwrap_or(0.0));
+                }
+            }
         }
+        for (&day, (_, cs, _, _)) in &readiness {
+            let mut v: Vec<f64> = cs
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.key,
+                        "resting_heart_rate" | "hrv_balance" | "recovery_index"
+                    )
+                })
+                .filter_map(|c| c.score)
+                .collect();
+            if let Some(s) = sleep_scores.get(&day).and_then(|s| s.0) {
+                v.push(s);
+            }
+            if v.len() >= 3 {
+                nightly.insert(day, mean(&v).unwrap_or(0.0));
+            }
+        }
+        let fe = pos.get(&today).map(|&i| &feats[i]).or_else(|| feats.last());
+        let sr_raw = calib::sleep_recovery_series(&nightly, today)
+            .or_else(|| calib::sleep_recovery_series(&nightly, today - 1));
+        let r14 = fe.and_then(|f| f.get("restored14w").copied());
+        let s14 = fe.and_then(|f| f.get("stressed14w").copied());
+        let model = cal.resilience.as_ref();
+        let pick = |fitted: Option<&calib::Fitted>,
+                    x: Option<f64>,
+                    default: &dyn Fn(f64) -> f64|
+         -> Option<f64> {
+            let x = x?;
+            Some(match fitted {
+                Some(m) => m.curve.predict(&[x]),
+                None => default(x).clamp(0.0, 100.0),
+            })
+        };
+        let sr = pick(
+            model.and_then(|m| m.sleep_recovery.as_ref()),
+            sr_raw,
+            &|x| x,
+        );
+        let dr = pick(model.and_then(|m| m.daytime_recovery.as_ref()), r14, &|x| {
+            curve(
+                x,
+                &[(0.0, 20.0), (30.0, 50.0), (60.0, 75.0), (120.0, 100.0)],
+            )
+        });
+        let sl = pick(model.and_then(|m| m.stress.as_ref()), s14, &|x| {
+            curve(
+                x,
+                &[
+                    (0.0, 100.0),
+                    (60.0, 80.0),
+                    (120.0, 60.0),
+                    (240.0, 30.0),
+                    (360.0, 10.0),
+                ],
+            )
+        });
+        let stress_days_14 = (today - 13..=today)
+            .filter(|d| stress.contains_key(d))
+            .count();
+        match (sr, dr, sl) {
+            (Some(sr), Some(dr), Some(sl)) if stress_days_14 >= 5 => {
+                let (w, cuts) = model
+                    .filter(|m| m.n >= 20)
+                    .map(|m| (m.weights, m.cuts))
+                    .unwrap_or(([0.45, 0.25, 0.30], [50.0, 63.0, 75.0, 85.0]));
+                let combined = w[0] * sr + w[1] * dr + w[2] * sl;
+                json!({
+                    "available": true,
+                    "level": calib::LEVELS[calib::level_of(combined, &cuts)],
+                    "score": combined.round(),
+                    "sleep_recovery": sr.round(), "daytime_recovery": dr.round(), "stress_load": sl.round(),
+                    "days": stress_days_14,
+                    "calibrated": model.is_some_and(|m| m.n >= 20),
+                })
+            }
+            _ => json!({ "available": false, "days": stress_days_14 }),
+        }
+    };
+
+    // VO₂max: anchored to your last Oura (or manually entered) value -------------
+    let fitness = {
+        let own_rhr: Vec<f64> = mains_sorted
+            .iter()
+            .rev()
+            .take(14)
+            .filter_map(|&i| nights[i].lowest_hr)
+            .collect();
+        let rhr_now = (own_rhr.len() >= 5).then(|| median(&own_rhr)).flatten();
+        let hrmax_seen = workouts
+            .iter()
+            .filter_map(|w| w.max_hr)
+            .filter(|h| (120.0..=220.0).contains(h))
+            .fold(None, |m: Option<f64>, h| Some(m.map_or(h, |m| m.max(h))));
+        let manual: Option<calib::Vo2Anchor> = journal::get_setting(journal_path, "vo2max_manual")
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                let vo2 = f(&v["vo2"])?;
+                let day = v["day"].as_i64()?;
+                let near: Vec<f64> = days_vec
+                    .iter()
+                    .filter(|d| (d.day - day).abs() <= 14)
+                    .filter_map(|d| d.lowest_hr)
+                    .collect();
+                Some(calib::Vo2Anchor {
+                    vo2,
+                    rhr: median(&near).unwrap_or(0.0),
+                    day,
+                })
+            });
+        let anchor = match (&manual, &cal.vo2) {
+            (Some(m), Some(o)) => Some(if m.day >= o.day { m.clone() } else { o.clone() }),
+            (Some(m), None) => Some(m.clone()),
+            (None, o) => o.clone(),
+        };
+        let non_exercise = f(&summary["fitness"]["vo2max"]);
+        let (vo2, method) = calib::vo2_estimate(
+            age,
+            female,
+            rhr_now,
+            hrmax_seen,
+            non_exercise,
+            anchor.as_ref().filter(|a| a.rhr > 30.0),
+        );
+        json!({
+            "vo2max": vo2.map(|v| (v * 10.0).round() / 10.0),
+            "method": method,
+            "anchor": anchor.as_ref().map(|a| json!({ "vo2": a.vo2, "ymd": ymd_of_day(a.day), "manual": manual.as_ref().is_some_and(|m| m.day == a.day) })),
+            "rhr_now": rhr_now,
+            "age": age, "female": female,
+        })
     };
 
     // bedtime guidance: when you sleep best
@@ -1207,13 +1756,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
             let starts: Vec<f64> = recent
                 .iter()
                 .filter(|n| n.score.unwrap_or(0.0) >= med)
-                .map(|n| {
-                    let mut h = local_hour(n.start_unix, tz);
-                    if h < 15.0 {
-                        h += 24.0;
-                    }
-                    h
-                })
+                .map(|n| local_bed_h(n.start_unix, tz))
                 .collect();
             median(&starts).map(|m| {
                 json!({ "available": true, "window_start_h": (m - 0.25) % 24.0, "window_end_h": (m + 0.5) % 24.0, "nights": recent.len() })
@@ -1225,21 +1768,31 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     .unwrap_or_else(|| json!({ "available": false }));
 
     // detected activities from the last 14 days that are not already logged
-    let detected: Vec<Value> = detect_activities(&met, (today - 13) * 1440, tz, weight)
-        .into_iter()
-        .filter(|a| !a["key"].as_str().is_some_and(|k| dismissed.contains(k)))
-        .filter(|a| {
-            let (s, e) = (a["start_unix"].as_f64().unwrap_or(0.0), a["end_unix"].as_f64().unwrap_or(0.0));
-            !workouts.iter().any(|w| (w.start_unix as f64) < e && (w.end_unix as f64) > s)
-        })
-        .collect();
+    let detected: Vec<Value> =
+        detect_activities(&met, (today - 13) * 1440, tz, weight, cal.kcal_factor())
+            .into_iter()
+            .filter(|a| !a["key"].as_str().is_some_and(|k| dismissed.contains(k)))
+            .filter(|a| {
+                let (s, e) = (
+                    a["start_unix"].as_f64().unwrap_or(0.0),
+                    a["end_unix"].as_f64().unwrap_or(0.0),
+                );
+                !workouts
+                    .iter()
+                    .any(|w| (w.start_unix as f64) < e && (w.end_unix as f64) > s)
+            })
+            .collect();
 
     let rest_active = rests.iter().any(|(_, e)| e.is_none());
     let rest_since = rests.iter().find(|(_, e)| e.is_none()).map(|(s, _)| *s);
     let device = &summary["device"];
     let mut battery_history: Vec<(f64, f64)> = device["battery_history"]
         .as_array()
-        .map(|a| a.iter().filter_map(|p| Some((f(&p[0])?, f(&p[1])?))).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| Some((f(&p[0])?, f(&p[1])?)))
+                .collect()
+        })
         .unwrap_or_default();
     battery_history.extend(app_battery.iter().copied());
     battery_history.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1264,18 +1817,30 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         },
         "latest_hr": summary["vitals"]["hr"],
         "profile": summary["profile"],
-        "goals": { "activity_kcal": base_goal, "steps": step_goal },
+        "goals": { "activity_kcal": base_goal, "steps": step_goal, "activity_kcal_auto": user_goal.is_none() && cal.goal.is_some() },
         "days": days_json,
         "trends": trends,
+        "history": {
+            "imported_days": imported_days.len(),
+            "through_ymd": imported_days.last().map(|d| ymd_of_day(*d)),
+        },
+        "calibration": {
+            "active": cal.days > 0,
+            "days": cal.days,
+            "sleep": cal.is_calibrated("sleep"),
+            "readiness": cal.is_calibrated("readiness"),
+            "activity": cal.is_calibrated("activity"),
+            "steps": cal.steps.as_ref().is_some_and(|s| s.used),
+            "stress": stress_out.calibrated,
+            "staging": cal.staging.is_some() && staged_deep.len() >= 21,
+        },
         "sleep_debt": summary["sleep_debt"],
         "symptoms": summary["symptoms"],
-        "fitness": {
-            "vo2max": summary["fitness"]["vo2max"],
-            "age": age, "female": female,
-        },
+        "fitness": fitness,
         "resilience": resilience,
         "bedtime": bedtime,
-        "stress_available": stress_available,
+        "stress_available": stress_out.available,
+        "stress_baseline_days": stress_out.baseline_days,
         "detected_activities": detected,
         "rest_mode": { "active": rest_active, "since_unix": rest_since },
         "clock_warnings": summary["clock"]["warnings"],

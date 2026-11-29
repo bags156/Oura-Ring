@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import io.github.bags156.oura.data.AppView
 import io.github.bags156.oura.data.arr
 import io.github.bags156.oura.data.bool
+import io.github.bags156.oura.data.int
 import io.github.bags156.oura.data.num
 import io.github.bags156.oura.data.objects
 import io.github.bags156.oura.data.str
@@ -95,7 +96,7 @@ fun HealthScreen(nav: Nav, view: AppView?) {
                     Text(Fmt.one(vo2), style = MaterialTheme.typography.headlineMedium, color = Palette.Heart)
                     Text("  VO₂ max (ml/kg/min)", color = Palette.TextDim, modifier = Modifier.padding(bottom = 4.dp))
                 }
-                Note("Estimated from your profile and activity (non-exercise model). Keep your age, sex and weight up to date under Ring → Profile.")
+                Note(vo2MethodText(view.fitness))
             }
         }
         // symptom radar
@@ -159,7 +160,8 @@ fun TrendsScreen(nav: Nav, view: AppView?, initial: String) {
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
-                for (r in listOf(7, 30, 90)) FilterChip(selected = range == r, onClick = { range = r }, label = { Text("$r days") })
+                val ranges = if ((view?.history.int("imported_days") ?: 0) > 0) listOf(7, 30, 90, 365) else listOf(7, 30, 90)
+                for (r in ranges) FilterChip(selected = range == r, onClick = { range = r }, label = { Text(if (r == 365) "1 year" else "$r days") })
             }
         }
         item {
@@ -171,6 +173,9 @@ fun TrendsScreen(nav: Nav, view: AppView?, initial: String) {
                     Note("Average ${fmtMetric(avg, metric.unit)} · latest ${fmtMetric(values.last().second, metric.unit)}")
                 }
                 TrendChart(values, metric.color, height = 200.dp, format = { fmtMetric(it, metric.unit) })
+                view?.history?.str("through_ymd")?.let { through ->
+                    Note("Includes your imported Oura history through ${Fmt.dayTitle(through)}.")
+                }
             }
         }
         item {

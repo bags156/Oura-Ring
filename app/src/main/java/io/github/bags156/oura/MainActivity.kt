@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
             "about" -> nav.push(Screen.About)
             "pair" -> nav.push(Screen.Pair)
             "sync" -> nav.push(Screen.BackgroundSync)
+            "calibration" -> nav.push(Screen.Calibration)
             "diagnostics" -> nav.push(Screen.Diagnostics)
         }
     }

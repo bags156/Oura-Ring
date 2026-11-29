@@ -96,6 +96,13 @@ done
 launch --es demo 1 --ei day 9
 shoot 04-today-rough-day 6
 
+# Oura history & calibration (demo mode imports a synthetic Oura export)
+launch --es demo 1 --es screen calibration
+shoot 05-calibration 8
+scroll_down; shoot 05-calibration-2 2
+scroll_down; shoot 05-calibration-3 2
+scroll_down; shoot 05-calibration-4 2
+
 # crashes / errors from this app
 adb logcat -d -v time > "$OUT/logcat-full.txt" || true
 grep -E "AndroidRuntime|FATAL|Ring/|$PKG|jna|UnsatisfiedLink|uniffi" "$OUT/logcat-full.txt" > "$OUT/logcat.txt" || true

@@ -7,12 +7,18 @@
 //! * `view` — the app's view model: Readiness / Sleep / Activity scores, stress,
 //!   resilience and trends on top of `oura_summary::build_summary`.
 //! * `journal` — tags, workouts, rest mode and settings in a separate `journal.db`.
-//! * `demo` — a synthetic ring history for exploring the app before pairing.
+//! * `history` / `calib` — import your Oura data export and calibrate every score
+//!   to your own Oura history.
+//! * `demo` / `synth` — a synthetic ring history and Oura export for exploring the
+//!   app before pairing.
 
 uniffi::setup_scaffolding!();
 
+pub mod calib;
 pub mod demo;
 pub mod ext;
+pub mod history;
+pub mod synth;
 pub mod journal;
 mod upstream;
 pub mod view;
@@ -73,6 +79,52 @@ pub fn set_profile_json(db_path: String, profile_json: String) -> Result<(), Syn
     }
     oura_summary::write_profile(std::path::Path::new(&db_path), &v)
         .map(|_| ())
+        .map_err(|e| SyncError::Failed(e.to_string()))
+}
+
+// ── Oura history import + calibration ───────────────────────────────────────
+
+fn profile_basics(db_path: &str) -> (f64, f64) {
+    let p = oura_summary::read_profile(std::path::Path::new(db_path));
+    let w = if p.weight_kg > 20.0 { p.weight_kg } else { 75.0 };
+    let a = if p.age > 0.0 { p.age } else { 40.0 };
+    (w, a)
+}
+
+/// Import an Oura data export (the ZIP from the Membership Hub, a folder, or a CSV)
+/// into `journal_path`, then fit the per-user calibration. Returns the report JSON.
+#[uniffi::export]
+pub fn oura_import(journal_path: String, db_path: String, file_path: String, tz_hours: f64) -> Result<String, SyncError> {
+    let (w, a) = profile_basics(&db_path);
+    history::import(&journal_path, std::path::Path::new(&file_path), w, a, tz_hours, now_unix_f())
+        .map(|v| v.to_string())
+        .map_err(SyncError::Failed)
+}
+
+/// Last import + calibration report (for the calibration screen).
+#[uniffi::export]
+pub fn oura_history_status(journal_path: String) -> String {
+    history::status(&journal_path).to_string()
+}
+
+/// Forget the imported history, its workouts and the calibration.
+#[uniffi::export]
+pub fn oura_history_clear(journal_path: String) -> Result<(), SyncError> {
+    history::clear(&journal_path).map_err(sql_err)
+}
+
+/// Re-fit the calibration from stored history (e.g. after a profile change).
+#[uniffi::export]
+pub fn oura_recalibrate(journal_path: String, db_path: String) -> String {
+    let (w, a) = profile_basics(&db_path);
+    history::recalibrate(&journal_path, w, a).report().to_string()
+}
+
+/// A synthetic Oura export for demo mode: `days` days ending `end_days_ago` days ago.
+#[uniffi::export]
+pub fn write_demo_export(zip_path: String, days: u32, end_days_ago: u32, tz_hours: f64) -> Result<(), SyncError> {
+    let today = ((now_unix_f() + tz_hours * 3600.0) / 86_400.0).floor() as i64;
+    synth::write_export(&zip_path, days, today - end_days_ago as i64, tz_hours, 0x5eed_0a2a)
         .map_err(|e| SyncError::Failed(e.to_string()))
 }
 
@@ -245,6 +297,42 @@ mod tests {
         assert!(s["stages_5min"].as_array().unwrap().len() > 50);
         assert!(s["hr"].as_array().unwrap().len() > 20);
         assert!(s["contributors"].as_array().unwrap().len() == 7);
+    }
+
+    #[test]
+    fn imported_history_calibrates_the_view() {
+        let dir = tmpdir("calibrated");
+        let db = dir.join("oura.db").to_string_lossy().into_owned();
+        let journal = dir.join("journal.db").to_string_lossy().into_owned();
+        let zip = dir.join("export.zip").to_string_lossy().into_owned();
+        write_demo_data(db.clone(), 30, -6.0).unwrap();
+        // before: built-in curves
+        let before: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), -6.0, 60)).unwrap();
+        assert_eq!(before["calibration"]["active"], false);
+        write_demo_export(zip.clone(), 200, 31, -6.0).unwrap();
+        let rep: Value = serde_json::from_str(&oura_import(journal.clone(), db.clone(), zip, -6.0).unwrap()).unwrap();
+        assert_eq!(rep["import"]["days"], 200, "{rep}");
+        let v: Value = serde_json::from_str(&app_view_json(db, journal.clone(), -6.0, 60)).unwrap();
+        let c = &v["calibration"];
+        assert_eq!(c["active"], true, "{c}");
+        for k in ["sleep", "readiness", "activity", "steps"] {
+            assert_eq!(c[k], true, "{k}: {c}");
+        }
+        assert_eq!(v["history"]["imported_days"], 200);
+        let days = v["days"].as_array().unwrap();
+        // baselines come from the history: no provisional readiness, even on day one
+        let oldest = days.iter().rev().find(|d| d["readiness"]["score"].is_number()).unwrap();
+        assert_eq!(oldest["readiness"]["provisional"], false, "{}", oldest["readiness"]);
+        assert!(days.iter().any(|d| d["sleep"]["calibrated"] == true));
+        // trends reach back into the imported history
+        assert!(v["trends"]["readiness"].as_array().unwrap().len() >= 200);
+        assert_eq!(v["fitness"]["method"], "anchored", "{}", v["fitness"]);
+        assert!(v["fitness"]["vo2max"].as_f64().unwrap() > 30.0);
+        let st: Value = serde_json::from_str(&oura_history_status(journal.clone())).unwrap();
+        assert_eq!(st["calibration"]["available"], true);
+        oura_history_clear(journal.clone()).unwrap();
+        let st: Value = serde_json::from_str(&oura_history_status(journal)).unwrap();
+        assert_eq!(st["calibration"]["available"], false);
     }
 
     #[test]

@@ -51,6 +51,7 @@ fun ReadinessScreen(nav: Nav, view: AppView?) {
             item {
                 SectionTitle("Contributors")
                 Card { ContributorList(r.contributors, Palette.Readiness) }
+                if (r.calibrated) CalibratedNote { nav.push(Screen.Calibration) }
             }
         }
         day?.sleep?.let { s ->
@@ -63,7 +64,7 @@ fun ReadinessScreen(nav: Nav, view: AppView?) {
                 Spacer(Modifier.height(8.dp))
                 StatRow(
                     Triple("BODY TEMP", Fmt.tempDelta(s.tempDev), "vs. your baseline"),
-                    Triple("RECOVERY INDEX", Fmt.one(s.recoveryH, " h"), "lowest HR → wake"),
+                    Triple("RECOVERY INDEX", Fmt.one(s.recoveryH, " h"), "HR settled → wake"),
                 )
             }
             item {
@@ -141,6 +142,7 @@ fun SleepScreen(nav: Nav, view: AppView?) {
         item {
             SectionTitle("Contributors")
             Card { ContributorList(s.score.contributors, Palette.Sleep) }
+            if (s.score.calibrated) CalibratedNote { nav.push(Screen.Calibration) }
         }
         item {
             SectionTitle("Details")
@@ -312,6 +314,7 @@ fun ActivityScreen(nav: Nav, view: AppView?) {
         item {
             SectionTitle("Contributors")
             Card { ContributorList(a.score.contributors, Palette.Activity) }
+            if (a.score.calibrated) CalibratedNote { nav.push(Screen.Calibration) }
         }
         item {
             SectionTitle("Workouts")

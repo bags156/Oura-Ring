@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS oura_history (
+    day INTEGER PRIMARY KEY,
+    json TEXT NOT NULL
+);
 ";
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {

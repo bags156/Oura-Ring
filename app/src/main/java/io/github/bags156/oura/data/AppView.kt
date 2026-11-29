@@ -45,6 +45,7 @@ class Contributor(val j: JSONObject) {
     val unit: String get() = j.optString("unit")
     val weight: Double get() = j.optDouble("weight", 0.0)
     val note: String get() = j.optString("note")
+    val calibrated: Boolean get() = j.bool("calibrated")
 }
 
 class Score(val j: JSONObject) {
@@ -52,6 +53,8 @@ class Score(val j: JSONObject) {
     val label: String? get() = j.str("label")
     val provisional: Boolean get() = j.bool("provisional")
     val restMode: Boolean get() = j.bool("rest_mode")
+    /** Scored on curves fitted to your imported Oura history. */
+    val calibrated: Boolean get() = j.bool("calibrated")
     val contributors: List<Contributor> get() = j.arr("contributors").objects().map(::Contributor)
 }
 
@@ -169,6 +172,8 @@ class AppView(val j: JSONObject) {
         }
     }
     val goals: JSONObject? get() = j.obj("goals")
+    val calibration: JSONObject? get() = j.obj("calibration")
+    val history: JSONObject? get() = j.obj("history")
 
     fun trend(key: String): List<Pair<String, Double>> {
         val a = trends.arr(key) ?: return emptyList()

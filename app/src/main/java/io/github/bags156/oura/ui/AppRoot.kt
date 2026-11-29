@@ -55,6 +55,7 @@ sealed interface Screen {
     data object About : Screen
     data object Pair : Screen
     data object BackgroundSync : Screen
+    data object Calibration : Screen
     data class WorkoutDetail(val id: Long) : Screen
 }
 
@@ -136,6 +137,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
             Screen.About -> AboutScreen(nav)
             Screen.Pair -> PairScreen(onDone = { nav.pop() }, onCancel = { nav.pop() })
             Screen.BackgroundSync -> BackgroundSyncScreen(nav)
+            Screen.Calibration -> CalibrationScreen(nav, view)
             is Screen.WorkoutDetail -> WorkoutDetailScreen(nav, view, top.id)
         }
         return

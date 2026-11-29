@@ -805,11 +805,13 @@ dependencies = [
  "oura-store",
  "oura-summary",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "uniffi",
+ "zip",
 ]
 
 [[package]]
