@@ -10,11 +10,50 @@ mkdir -p "$OUT"
 adb shell settings put system screen_off_timeout 1800000 || true
 adb shell svc power stayon true || true
 adb shell wm dismiss-keyguard || true
+# The emulator's own launcher often shows "isn't responding" right after boot; hide such
+# dialogs, and let the launcher settle before the first screenshot.
+adb shell settings put global hide_error_dialogs 1 || true
+sleep 20
 adb install -r -g app/build/outputs/apk/debug/app-debug.apk
 adb logcat -c || true
 
+# Taps the centre of the first on-screen element whose text contains $1.
+tap_text() {
+  adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || return 0
+  adb shell cat /sdcard/ui.xml > ui.xml 2>/dev/null || return 0
+  local point
+  point=$(python3 - "$1" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+needle = sys.argv[1]
+try:
+    nodes = ET.parse("ui.xml").iter("node")
+except Exception:
+    nodes = []
+for node in nodes:
+    if needle in (node.get("text") or ""):
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+        print((x1 + x2) // 2, (y1 + y2) // 2)
+        break
+PY
+)
+  [ -n "$point" ] && adb shell input tap $point
+}
+
+dismiss_system_dialogs() {
+  for _ in 1 2 3; do
+    adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || return 0
+    if adb shell cat /sdcard/ui.xml 2>/dev/null | grep -q "isn't responding"; then
+      tap_text "Wait"
+      sleep 2
+    else
+      return 0
+    fi
+  done
+}
+
 shoot() {
   sleep "${2:-3}"
+  dismiss_system_dialogs
   adb exec-out screencap -p > "$OUT/$1.png"
   echo "captured $1"
 }
