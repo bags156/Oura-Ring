@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["ring-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = true
+strip = true
+opt-level = 3
+panic = "unwind"
+
+# open_health carries a patched oura-store (vendor/oura-store) that oura-summary and
+# the session code rely on. Apply the same patch here so every crate links one copy.
+[patch."https://github.com/Th0rgal/open_oura"]
+oura-store = { git = "https://github.com/Th0rgal/open_health", rev = "8f616ec5bdf569e7faecbcefa2b8eff6f69ae2bc" }
