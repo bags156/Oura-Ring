@@ -133,7 +133,14 @@ fun SleepScreen(nav: Nav, view: AppView?) {
                     StageRow("REM", s.remMin, s.inBedMin, Palette.Rem)
                     StageRow("Light", s.lightMin, s.inBedMin, Palette.Light)
                     StageRow("Deep", s.deepMin, s.inBedMin, Palette.Deep)
-                    Note(if (s.stagingSource == "ring") "Stages from the ring's own sleep analysis." else "Stages estimated from heart rate, HRV and movement.")
+                    Note(
+                        when (s.stagingSource) {
+                            "ring" -> "Stages from the ring's own sleep analysis."
+                            "personal" -> "Stages from your personal model, trained on Oura's staging of your nights."
+                            "oura" -> "Oura's own stages, from your imported history."
+                            else -> "Stages estimated from heart rate, HRV and movement."
+                        },
+                    )
                 } else {
                     Note("The ring hasn't analysed this night's stages yet — sync again later this morning.")
                 }
