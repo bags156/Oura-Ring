@@ -1737,6 +1737,141 @@ fn fit_steps(days: &[&Day]) -> Option<StepModel> {
     })
 }
 
+/// Steps calibrated against your phone's own step counter (via Health Connect).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhoneStepModel {
+    pub cadence: Vec<f64>,
+    /// steps credited per `real_step` gait packet the ring recorded
+    pub per_gait_packet: f64,
+    pub hours: usize,
+    pub days: usize,
+    /// median absolute % error of daily totals vs. the phone, held out by day
+    pub mape: f64,
+    pub base_mape: f64,
+    pub used: bool,
+}
+
+/// One hour paired with the phone: MET hat-basis, ring gait packets, phone steps, day.
+pub struct PhoneHour {
+    pub basis: Vec<f64>,
+    pub gait: f64,
+    pub steps: f64,
+    pub day: i64,
+}
+
+/// Box-constrained ridge (toward `prior`) by exact coordinate descent.
+fn box_ridge(rows: &[(&[f64], f64)], prior: &[f64], lam: f64, max: &[f64]) -> Vec<f64> {
+    let k = prior.len();
+    let mut g = vec![vec![0.0; k]; k];
+    let mut h = vec![0.0; k];
+    for (x, y) in rows {
+        for i in 0..k {
+            h[i] += x[i] * y;
+            for j in 0..k {
+                g[i][j] += x[i] * x[j];
+            }
+        }
+    }
+    for i in 0..k {
+        g[i][i] += lam;
+        h[i] += lam * prior[i];
+    }
+    let mut w = prior.to_vec();
+    for _ in 0..500 {
+        let mut delta = 0.0;
+        for j in 0..k {
+            if g[j][j] <= 0.0 {
+                continue;
+            }
+            let r: f64 = h[j] - (0..k).filter(|&i| i != j).map(|i| g[j][i] * w[i]).sum::<f64>();
+            let nw = (r / g[j][j]).clamp(0.0, max[j]);
+            delta += (nw - w[j]).abs();
+            w[j] = nw;
+        }
+        if delta < 1e-6 {
+            break;
+        }
+    }
+    w
+}
+
+/// Fit your steps to your phone's step counter. Hours when the phone clearly
+/// wasn't with you (it counted far fewer steps than the ring's movement implies)
+/// are dropped iteratively. Used only if it beats `prior` on held-out days.
+pub fn fit_phone_steps(hours: &[PhoneHour], prior: &[f64]) -> Option<PhoneStepModel> {
+    let k = MET_KNOTS.len();
+    let mut prior_w = prior.to_vec();
+    prior_w.push(0.0);
+    let mut max = vec![220.0; k];
+    max.push(60.0);
+    let xs: Vec<Vec<f64>> = hours.iter().map(|h| h.basis.iter().copied().chain(std::iter::once(h.gait)).collect()).collect();
+    let predict = |w: &[f64], x: &[f64]| x.iter().zip(w).map(|(a, b)| a * b).sum::<f64>();
+    let mut keep: Vec<usize> = (0..hours.len()).collect();
+    let scale: f64 = xs.iter().map(|x| x.iter().map(|v| v * v).sum::<f64>()).sum::<f64>() / xs.len().max(1) as f64;
+    let lam = 0.05 * scale;
+    let mut w = prior_w.clone();
+    for _ in 0..3 {
+        let rows: Vec<(&[f64], f64)> = keep.iter().map(|&i| (xs[i].as_slice(), hours[i].steps)).collect();
+        if rows.len() < 48 {
+            return None;
+        }
+        w = box_ridge(&rows, &prior_w, lam, &max);
+        keep.retain(|&i| {
+            let p = predict(&w, &xs[i]);
+            !(p > 200.0 && hours[i].steps < 0.35 * p)
+        });
+    }
+    let days: Vec<i64> = {
+        let mut d: Vec<i64> = keep.iter().map(|&i| hours[i].day).collect();
+        d.sort();
+        d.dedup();
+        d
+    };
+    if days.len() < 7 {
+        return None;
+    }
+    // held-out by day: daily totals over the kept hours
+    let folds = 5.min(days.len());
+    let (mut errs, mut base_errs) = (Vec::new(), Vec::new());
+    for f in 0..folds {
+        let test_days: Vec<i64> = days.iter().enumerate().filter(|(i, _)| i % folds == f).map(|(_, d)| *d).collect();
+        let train: Vec<(&[f64], f64)> = keep
+            .iter()
+            .filter(|&&i| !test_days.contains(&hours[i].day))
+            .map(|&i| (xs[i].as_slice(), hours[i].steps))
+            .collect();
+        if train.len() < 24 {
+            continue;
+        }
+        let wf = box_ridge(&train, &prior_w, lam, &max);
+        for d in &test_days {
+            let idx: Vec<usize> = keep.iter().copied().filter(|&i| hours[i].day == *d).collect();
+            let truth: f64 = idx.iter().map(|&i| hours[i].steps).sum();
+            if truth < 1000.0 {
+                continue;
+            }
+            let p: f64 = idx.iter().map(|&i| predict(&wf, &xs[i])).sum();
+            let b: f64 = idx.iter().map(|&i| predict(&prior_w, &xs[i])).sum();
+            errs.push((p - truth).abs() / truth * 100.0);
+            base_errs.push((b - truth).abs() / truth * 100.0);
+        }
+    }
+    if errs.len() < 5 {
+        return None;
+    }
+    let mape = median(&errs)?;
+    let base_mape = median(&base_errs)?;
+    Some(PhoneStepModel {
+        cadence: w[..k].to_vec(),
+        per_gait_packet: w[k],
+        hours: keep.len(),
+        days: days.len(),
+        mape,
+        base_mape,
+        used: mape < base_mape * 0.9,
+    })
+}
+
 fn fit_kcal(days: &[&Day], weight_kg: f64) -> Option<KcalModel> {
     let rows: Vec<(f64, f64)> = days
         .iter()
@@ -2115,6 +2250,37 @@ mod tests {
         let mid = align(45.0, &ours, &target);
         assert!(mid > 60.0 && mid < 80.0, "{mid}");
         assert_eq!(align(45.0, &ours[..10], &target), 45.0);
+    }
+
+    #[test]
+    fn phone_steps_fit_recovers_cadence_and_ignores_phone_left_behind() {
+        // truth: 20 % fewer steps than the default cadence, plus 3 steps per gait packet
+        let truth: Vec<f64> = DEFAULT_CADENCE.iter().map(|c| c * 0.8).collect();
+        let mut hours = Vec::new();
+        let mut s = 7u64;
+        let mut u = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for day in 0..30 {
+            for _ in 0..12 {
+                let mut b = vec![0.0; MET_KNOTS.len()];
+                for _ in 0..60 {
+                    let met = if u() < 0.3 { 3.0 + 2.0 * u() } else { 1.0 + 0.8 * u() };
+                    met_basis_add(&mut b, met);
+                }
+                let gait = (u() * 40.0).round();
+                let steps = steps_from_basis(&b, &truth) + 3.0 * gait;
+                // a quarter of hours: the phone sat on a desk
+                let phone = if u() < 0.25 { steps * 0.05 } else { steps * (1.0 + 0.03 * (u() - 0.5)) };
+                hours.push(PhoneHour { basis: b, gait, steps: phone, day });
+            }
+        }
+        let m = fit_phone_steps(&hours, &DEFAULT_CADENCE).unwrap();
+        assert!(m.used && m.mape < m.base_mape, "{m:?}");
+        assert!(m.mape < 6.0, "{m:?}");
     }
 
     #[test]

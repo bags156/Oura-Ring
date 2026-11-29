@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package io.github.bags156.oura.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -155,8 +158,52 @@ fun CalibrationScreen(nav: Nav, view: AppView?) {
                     cal.obj("stress")?.let { s ->
                         KeyValue("Typical day (stress)", "${Fmt.dur(s.num("stressed_min"))} stressed · ${Fmt.dur(s.num("restored_min"))} restored")
                     }
-                    cal.obj("staging")?.let {
-                        Note("Deep and REM minutes are mapped onto your Oura distribution once the ring has three weeks of nights — the ring's on-board staging and Oura's phone model disagree most there.")
+                }
+            }
+            item {
+                val st = status.obj("staging")
+                var pref by remember { mutableStateOf(Repository.setting("staging_source") ?: "auto") }
+                SectionTitle("Sleep stages")
+                Card {
+                    if (st.bool("available")) {
+                        KeyValue("Agreement with Oura's stages", "${Fmt.int(st.num("accuracy")?.times(100))}% of 30-s epochs", valueColor = Palette.Good)
+                        Note(
+                            "Your personal staging model, measured on ${st.int("nights_test")} recent nights it never saw " +
+                                "(trained on ${st.int("nights_train")}). Cohen's κ ${String.format(Locale.US, "%.2f", st.num("kappa") ?: 0.0)}; " +
+                                "guessing from the time of night alone scores ${Fmt.int(st.num("baseline_accuracy")?.times(100))}%.",
+                        )
+                        KeyValue("Deep sleep per night", "±${Fmt.int(st.num("deep_mae"))} min")
+                        KeyValue("REM per night", "±${Fmt.int(st.num("rem_mae"))} min")
+                        KeyValue("Light sleep per night", "±${Fmt.int(st.num("light_mae"))} min")
+                        KeyValue("Awake per night", "±${Fmt.int(st.num("awake_mae"))} min")
+                        Note("It learned Oura's own 30-second stages for your nights from the ring's 5-minute heart rate and HRV and 30-second movement — what the ring keeps measuring after the switch — following the design of Oura's published staging study.")
+                        Spacer(Modifier.height(6.dp))
+                        Text("Stages shown in the app", style = MaterialTheme.typography.titleSmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for ((key, label) in listOf("auto" to "Automatic", "personal" to "Personal model", "ring" to "Ring's own")) {
+                                FilterChip(
+                                    selected = pref == key,
+                                    onClick = {
+                                        pref = key
+                                        scope.launch { Repository.setSetting("staging_source", key) }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                        Note(
+                            when {
+                                pref == "ring" -> "Using the ring's on-board staging."
+                                pref == "personal" -> "Using your personal model."
+                                status.bool("staging_used") -> "Automatic: using your personal model (it clears 60% agreement and κ 0.4)."
+                                else -> "Automatic: using the ring's on-board staging — the model didn't clear 60% agreement and κ 0.4."
+                            },
+                        )
+                    } else {
+                        Note("A personal staging model needs nights with Oura's hypnogram in the export (sleepmodel.csv). This import didn't include enough of them.")
+                        if (cal.obj("staging") != null) {
+                            Note("Meanwhile, deep and REM minutes are mapped onto your Oura distribution once the ring has three weeks of nights.")
+                        }
                     }
                 }
             }

@@ -56,6 +56,15 @@ class Prefs(context: Context) {
         get() = p.getString("last_sync_error", null)
         set(v) = p.edit().putString("last_sync_error", v).apply()
 
+    /** Calibrate the ring's steps with the phone's own step count (Health Connect, read). */
+    var phoneSteps: Boolean
+        get() = p.getBoolean("phone_steps", false)
+        set(v) = p.edit().putBoolean("phone_steps", v).apply()
+
+    var lastPhoneStepsUnix: Long
+        get() = p.getLong("last_phone_steps_unix", 0L)
+        set(v) = p.edit().putLong("last_phone_steps_unix", v).apply()
+
     var lastHealthExportUnix: Long
         get() = p.getLong("last_hc_export_unix", 0L)
         set(v) = p.edit().putLong("last_hc_export_unix", v).apply()

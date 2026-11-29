@@ -20,12 +20,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import io.github.bags156.oura.data.AppView
 import io.github.bags156.oura.data.DayView
 import io.github.bags156.oura.data.Repository
+import java.time.LocalDate
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 
 enum class Tab(val label: String, val icon: ImageVector) {
     Today("Today", AppIcons.Today),
@@ -56,6 +60,7 @@ sealed interface Screen {
     data object Pair : Screen
     data object BackgroundSync : Screen
     data object Calibration : Screen
+    data object Calendar : Screen
     data class WorkoutDetail(val id: Long) : Screen
 }
 
@@ -89,22 +94,73 @@ class Nav {
         if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
     }
 
-    fun day(view: AppView?): DayView? = view?.days?.getOrNull(dayIndex.coerceIn(0, ((view.days.size) - 1).coerceAtLeast(0)))
+    /** A date outside the recent window, loaded on demand (see [openDate]). */
+    var archive by mutableStateOf<DayView?>(null)
+    var loadingDate by mutableStateOf<String?>(null)
+    var scope: CoroutineScope? = null
+    /** A date to open once the view is loaded (debug extra). */
+    var pendingDate: String? = null
+
+    fun day(view: AppView?): DayView? =
+        archive ?: view?.days?.getOrNull(dayIndex.coerceIn(0, ((view.days.size) - 1).coerceAtLeast(0)))
+
+    /** Show `ymd` (YYYY-MM-DD) on the day screens: a recent day directly, any older
+     *  one (ring data or imported Oura history) loaded from the core. */
+    fun openDate(ymd: String, view: AppView?) {
+        dayChosen = true
+        val idx = view?.days?.indexOfFirst { it.ymd == ymd } ?: -1
+        if (idx >= 0) {
+            archive = null
+            loadingDate = null
+            dayIndex = idx
+            return
+        }
+        val s = scope ?: return
+        loadingDate = ymd
+        s.launch {
+            val d = Repository.dayDetail(ymd)
+            if (loadingDate == ymd) {
+                archive = d
+                loadingDate = null
+            }
+        }
+    }
+
+    fun today() {
+        archive = null
+        loadingDate = null
+        dayIndex = 0
+    }
 
     fun older(view: AppView?) {
         dayChosen = true
-        if (view != null && dayIndex < view.days.size - 1) dayIndex++
+        val a = archive
+        if (a == null && view != null && dayIndex < view.days.size - 1) {
+            dayIndex++
+            return
+        }
+        val cur = (a ?: day(view))?.ymd ?: return
+        runCatching { LocalDate.parse(cur).minusDays(1).toString() }.getOrNull()?.let { openDate(it, view) }
     }
 
-    fun newer() {
+    fun newer(view: AppView? = null) {
         dayChosen = true
-        if (dayIndex > 0) dayIndex--
+        val a = archive
+        if (a == null) {
+            if (dayIndex > 0) dayIndex--
+            return
+        }
+        val next = runCatching { LocalDate.parse(a.ymd).plusDays(1) }.getOrNull() ?: return
+        if (!next.isAfter(LocalDate.now())) openDate(next.toString(), view)
     }
+
+    fun canGoNewer(): Boolean = archive != null || dayIndex > 0
 }
 
 @Composable
 fun AppRoot(nav: Nav = remember { Nav() }) {
     val view by Repository.view.collectAsState()
+    nav.scope = rememberCoroutineScope()
     var onboarded by remember { mutableStateOf(Repository.prefs.onboarded || Repository.prefs.demoMode || Repository.vault.hasKey()) }
 
     if (!onboarded) {
@@ -112,9 +168,18 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
         return
     }
 
-    LaunchedEffect(view) { nav.autoPick(view) }
+    LaunchedEffect(view) {
+        nav.autoPick(view)
+        val pending = nav.pendingDate
+        val v = view
+        if (pending != null && v != null && v.hasData) {
+            nav.pendingDate = null
+            nav.openDate(pending, v)
+        }
+    }
     BackHandler(enabled = nav.stack.isNotEmpty()) { nav.pop() }
     BackHandler(enabled = nav.stack.isEmpty() && nav.tab != Tab.Today) { nav.tab = Tab.Today }
+    BackHandler(enabled = nav.stack.isEmpty() && nav.tab == Tab.Today && (nav.archive != null || nav.loadingDate != null)) { nav.today() }
 
     val top = nav.stack.lastOrNull()
     if (top != null) {
@@ -138,6 +203,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
             Screen.Pair -> PairScreen(onDone = { nav.pop() }, onCancel = { nav.pop() })
             Screen.BackgroundSync -> BackgroundSyncScreen(nav)
             Screen.Calibration -> CalibrationScreen(nav, view)
+            Screen.Calendar -> CalendarScreen(nav, view)
             is Screen.WorkoutDetail -> WorkoutDetailScreen(nav, view, top.id)
         }
         return

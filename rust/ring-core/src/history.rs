@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::calib::{self, Calibration, Day};
 use crate::journal;
+use crate::staging::{self, NightSignals};
 
 // ── CSV ──────────────────────────────────────────────────────────────────────
 
@@ -341,6 +342,38 @@ struct Builder {
     workouts: Vec<journal::Workout>,
     files: Vec<Value>,
     tz_hours: f64,
+    /// per main night: signals + Oura's 30-second stages (for the staging model)
+    nights: Vec<(i64, NightSignals, Vec<u8>)>,
+}
+
+/// Everything parsed from an export.
+pub struct Parsed {
+    pub days: Vec<Day>,
+    pub workouts: Vec<journal::Workout>,
+    pub files: Vec<Value>,
+    pub nights: Vec<(i64, NightSignals, Vec<u8>)>,
+}
+
+fn digits(s: Option<&str>) -> Vec<u8> {
+    s.map(|s| s.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect()).unwrap_or_default()
+}
+
+/// A `{interval, items, timestamp}` sample cell as `(t, value)` points.
+fn sample(r: &Row, key: &str, min: f64) -> Vec<(f64, f64)> {
+    json_cell(r, key)
+        .and_then(|s| {
+            let t0 = parse_ts(s["timestamp"].as_str()?)?.0;
+            let iv = s["interval"].as_f64().unwrap_or(300.0);
+            Some(
+                s["items"]
+                    .as_array()?
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.as_f64().filter(|b| *b > min).map(|b| (t0 + i as f64 * iv, b)))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
 }
 
 const SLEEP_C: &[(&str, &[&str])] = &[
@@ -494,6 +527,10 @@ impl Builder {
                 let day = self.day(d);
                 day.stressed_min = num(&r, &["stresshigh"]).map(|s| s / 60.0);
                 day.restored_min = num(&r, &["recoveryhigh"]).map(|s| s / 60.0);
+                if let Some(k) = cell(&r, &["daysummary"]).map(|s| s.to_ascii_lowercase()) {
+                    let code = if k.contains("stress") { 3.0 } else if k.contains("restor") { 1.0 } else { 2.0 };
+                    day.oura.insert("stress_summary".into(), code);
+                }
             }
             Kind::DailyResilience => {
                 let level = cell(&r, &["level"]).map(|s| s.to_ascii_lowercase());
@@ -597,7 +634,7 @@ impl Builder {
         day.bed_end_h = end.map(local_hour_of);
     }
 
-    fn finish(mut self, trends: bool) -> (Vec<Day>, Vec<journal::Workout>, Vec<Value>) {
+    fn finish(mut self, trends: bool) -> Parsed {
         // main sleep per wake day: the longest long_sleep (else the longest period)
         let periods = std::mem::take(&mut self.periods);
         for (d, mut ps) in periods {
@@ -610,24 +647,31 @@ impl Builder {
             let min = |k: &[&str]| num(r, k).map(|s| s / 60.0);
             let start = cell(r, &["bedtimestart"]).and_then(parse_ts).map(|t| t.0);
             let end = cell(r, &["bedtimeend"]).and_then(parse_ts).map(|t| t.0);
-            let hr: Vec<(f64, f64)> = json_cell(r, "heartrate")
-                .and_then(|s| {
-                    let t0 = parse_ts(s["timestamp"].as_str()?)?.0;
-                    let iv = s["interval"].as_f64().unwrap_or(300.0);
-                    Some(
-                        s["items"]
-                            .as_array()?
+            let hr = sample(r, "heartrate", 25.0);
+            if let (Some(s), Some(e)) = (start, end) {
+                let labels = {
+                    let l30 = digits(cell(r, &["sleepphase30sec"]));
+                    if !l30.is_empty() {
+                        l30
+                    } else {
+                        digits(cell(r, &["sleepphase5min"]))
                             .iter()
-                            .enumerate()
-                            .filter_map(|(i, v)| {
-                                v.as_f64()
-                                    .filter(|b| *b > 25.0)
-                                    .map(|b| (t0 + i as f64 * iv, b))
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or_default();
+                            .flat_map(|c| std::iter::repeat_n(*c, 10))
+                            .collect()
+                    }
+                };
+                let signals = NightSignals {
+                    start: s,
+                    end: e,
+                    clock_start_h: local_hour_of(s),
+                    hr: hr.clone(),
+                    rmssd: sample(r, "hrv", 1.0),
+                    movement: digits(cell(r, &["movement30sec"])),
+                };
+                if !labels.is_empty() && signals.rmssd.len() >= 6 {
+                    self.nights.push((d, signals, labels));
+                }
+            }
             let temp = json_cell(r, "readiness").and_then(|v| v["temperature_deviation"].as_f64());
             let day = self.day(d);
             day.total_sleep_min = min(&["totalsleepduration"]);
@@ -663,7 +707,7 @@ impl Builder {
         if trends {
             scale_trends_units(&mut days);
         }
-        (days, self.workouts, self.files)
+        Parsed { days, workouts: self.workouts, files: self.files, nights: self.nights }
     }
 }
 
@@ -709,10 +753,7 @@ fn scale_trends_units(days: &mut [Day]) {
 }
 
 /// Parse everything readable at `path` into imported days + Oura workouts.
-pub fn parse_export(
-    path: &Path,
-    tz_hours: f64,
-) -> Result<(Vec<Day>, Vec<journal::Workout>, Vec<Value>), String> {
+pub fn parse_export(path: &Path, tz_hours: f64) -> Result<Parsed, String> {
     let sources = read_sources(path)?;
     if sources.is_empty() {
         return Err(
@@ -725,6 +766,7 @@ pub fn parse_export(
         workouts: vec![],
         files: vec![],
         tz_hours,
+        nights: vec![],
     };
     let mut trends = false;
     // sleep periods before daily files so a daily file can't be shadowed
@@ -758,11 +800,11 @@ pub fn parse_export(
             b.add(k, r);
         }
     }
-    let (mut days, workouts, files) = b.finish(trends);
-    days.retain(|d| {
+    let mut parsed = b.finish(trends);
+    parsed.days.retain(|d| {
         d.oura.len() + d.total_sleep_min.is_some() as usize + d.active_kcal.is_some() as usize > 0
     });
-    Ok((days, workouts, files))
+    Ok(parsed)
 }
 
 // ── storage ──────────────────────────────────────────────────────────────────
@@ -797,6 +839,66 @@ pub fn load_history(journal_path: &str) -> Vec<Day> {
         .unwrap_or_default()
 }
 
+pub fn save_nights(journal_path: &str, nights: &[(i64, NightSignals, Vec<u8>)]) -> rusqlite::Result<()> {
+    let mut c = journal::open(journal_path)?;
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM oura_nights", [])?;
+    {
+        let mut st = tx.prepare("INSERT OR REPLACE INTO oura_nights (day, json) VALUES (?1, ?2)")?;
+        for (d, s, l) in nights {
+            let labels: String = l.iter().map(|c| char::from(b'0' + c)).collect();
+            st.execute(params![d, json!({ "s": s, "l": labels }).to_string()])?;
+        }
+    }
+    tx.commit()
+}
+
+pub fn load_nights(journal_path: &str) -> Vec<(NightSignals, Vec<u8>)> {
+    let Ok(c) = journal::open(journal_path) else { return vec![] };
+    let Ok(mut st) = c.prepare("SELECT json FROM oura_nights ORDER BY day") else { return vec![] };
+    st.query_map([], |r| r.get::<_, String>(0))
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|s| {
+                    let v: Value = serde_json::from_str(&s).ok()?;
+                    let sig: NightSignals = serde_json::from_value(v["s"].clone()).ok()?;
+                    Some((sig, digits(v["l"].as_str())))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One imported night's signals + Oura's stages.
+pub fn load_night(journal_path: &str, day: i64) -> Option<(NightSignals, Vec<u8>)> {
+    let c = journal::open(journal_path).ok()?;
+    let s: String = c.query_row("SELECT json FROM oura_nights WHERE day = ?1", [day], |r| r.get(0)).ok()?;
+    let v: Value = serde_json::from_str(&s).ok()?;
+    Some((serde_json::from_value(v["s"].clone()).ok()?, digits(v["l"].as_str())))
+}
+
+/// The personal staging model, if one was trained.
+pub fn load_staging(journal_path: &str) -> Option<staging::StagingModel> {
+    journal::get_setting(journal_path, "staging_model").and_then(|s| serde_json::from_str(&s).ok())
+}
+
+/// (Re)train the personal staging model from the stored nights.
+pub fn retrain_staging(journal_path: &str) -> Option<staging::StagingMetrics> {
+    let nights = load_nights(journal_path);
+    match staging::train(&nights) {
+        Some(m) => {
+            let _ = journal::set_setting(journal_path, "staging_model", &serde_json::to_string(&m).unwrap_or_default());
+            Some(m.metrics)
+        }
+        None => {
+            if let Ok(c) = journal::open(journal_path) {
+                let _ = c.execute("DELETE FROM settings WHERE key = 'staging_model'", []);
+            }
+            None
+        }
+    }
+}
+
 pub fn load_calibration(journal_path: &str) -> Calibration {
     journal::get_setting(journal_path, "calibration")
         .map(|s| Calibration::from_json(&s))
@@ -806,8 +908,9 @@ pub fn load_calibration(journal_path: &str) -> Calibration {
 pub fn clear(journal_path: &str) -> rusqlite::Result<()> {
     let c = journal::open(journal_path)?;
     c.execute("DELETE FROM oura_history", [])?;
+    c.execute("DELETE FROM oura_nights", [])?;
     c.execute(
-        "DELETE FROM settings WHERE key IN ('calibration', 'oura_import')",
+        "DELETE FROM settings WHERE key IN ('calibration', 'oura_import', 'staging_model')",
         [],
     )?;
     c.execute("DELETE FROM workouts WHERE source = 'oura'", [])?;
@@ -846,7 +949,7 @@ pub fn import(
     tz_hours: f64,
     now_unix: f64,
 ) -> Result<Value, String> {
-    let (days, workouts, files) = parse_export(file, tz_hours)?;
+    let Parsed { days, workouts, files, nights } = parse_export(file, tz_hours)?;
     if days.is_empty() {
         return Err(
             "The files were read, but no days with scores or sleep data were found.".into(),
@@ -866,6 +969,8 @@ pub fn import(
         }
     }
     let cal = recalibrate(journal_path, weight_kg, age);
+    save_nights(journal_path, &nights).map_err(|e| e.to_string())?;
+    let staging_metrics = retrain_staging(journal_path);
     let count = |f: fn(&Day) -> bool| days.iter().filter(|d| f(d)).count();
     let summary = json!({
         "imported_unix": now_unix,
@@ -877,10 +982,11 @@ pub fn import(
         "activity_scores": count(|d| d.oura.contains_key("activity")),
         "nights": count(|d| d.total_sleep_min.is_some()),
         "workouts_added": added,
+        "hypnograms": nights.len(),
         "files": files,
     });
     let _ = journal::set_setting(journal_path, "oura_import", &summary.to_string());
-    Ok(json!({ "import": summary, "calibration": cal.report() }))
+    Ok(json!({ "import": summary, "calibration": cal.report(), "staging": staging_report(staging_metrics.as_ref()) }))
 }
 
 /// The calibration screen's data: last import + calibration report.
@@ -888,7 +994,27 @@ pub fn status(journal_path: &str) -> Value {
     let import = journal::get_setting(journal_path, "oura_import")
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .unwrap_or(Value::Null);
-    json!({ "import": import, "calibration": load_calibration(journal_path).report() })
+    let staging = load_staging(journal_path);
+    json!({
+        "import": import,
+        "calibration": load_calibration(journal_path).report(),
+        "staging": staging_report(staging.as_ref().map(|m| &m.metrics)),
+        "staging_used": staging.as_ref().is_some_and(|m| m.good()),
+    })
+}
+
+fn staging_report(m: Option<&staging::StagingMetrics>) -> Value {
+    let r2 = |x: f64| (x * 1000.0).round() / 1000.0;
+    match m {
+        Some(m) => json!({
+            "available": true,
+            "nights_train": m.nights_train, "nights_test": m.nights_test,
+            "accuracy": r2(m.accuracy), "kappa": r2(m.kappa), "baseline_accuracy": r2(m.baseline_accuracy),
+            "deep_mae": r2(m.deep_mae), "rem_mae": r2(m.rem_mae), "light_mae": r2(m.light_mae), "awake_mae": r2(m.awake_mae),
+            "confusion": m.confusion, "hmm": m.hmm,
+        }),
+        None => json!({ "available": false }),
+    }
 }
 
 #[cfg(test)]

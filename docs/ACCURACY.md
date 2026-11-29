@@ -11,7 +11,33 @@ The ring is the same, so anything the ring measures itself is the same data Oura
 | Resting (lowest) HR, average HRV | The nightly lowest HR and mean RMSSD, the same definitions as Oura's `lowest_heart_rate` / `average_hrv`. |
 | Skin temperature, deviation | The ring's own temperature. Deviation is measured against your own previous nights. |
 | SpO₂, breathing rate, live and daytime HR | The ring's own measurements. |
-| Sleep stages | The ring's **on-board** hypnogram. Oura re-stages each night on the phone with its own model, which isn't used here (proprietary). With calibration, deep and REM minutes are mapped onto your Oura distribution once the ring has 21 nights of its own. The mapping is blended in gradually and noted on the contributor ("≈ 72 min on Oura's scale"). |
+| Sleep stages | See *Sleep stages* below. |
+
+## Sleep stages
+
+Oura stages sleep on the phone with a model this app can't use: open_oura found it ships encrypted, with the key delivered by Oura's servers. Its published predecessor (Altini & Kinnunen, *Sensors* 2021) is a gradient-boosted tree classifier. It uses accelerometer, temperature, HRV and circadian features, each normalised within the night. In that study, agreement with polysomnography across four stages was:
+
+| Features | Agreement |
+|---|---|
+| Movement only | 57% |
+| + temperature | 60% |
+| + HRV | 76% |
+| + circadian | 79% |
+
+**Personal staging model (with an import).** The export holds Oura's own 30-second stages for every night. Alongside them it has 5-minute heart rate and RMSSD and 30-second movement classes.
+
+The ring computes those 5-minute values on board (`hrv_event`). Its `motion_period` events carry four motion levels, matching Oura's four movement classes. So the app trains the same kind of model on your nights, with Oura's stages as labels:
+
+- 24 features per epoch: per-night robust-normalised HR and HRV, their rolling means and spread, movement counts and time since and until movement, night progress, clock time, and a homeostatic decay term.
+- Gradient-boosted trees with a softmax output.
+- Optional HMM smoothing using your own stage transitions.
+- Tested on your newest 20% of nights, which it never saw. The app reports epoch agreement, Cohen's κ, per-night deep/REM/light/awake error, and a time-of-night-only baseline for comparison.
+
+The model replaces the ring's own staging only if it reaches 60% agreement and κ 0.4. You can also choose the source yourself.
+
+On the synthetic test export it reaches 93% (baseline 67%). Real nights will be lower. The metrics shown are measured on your own data.
+
+**Without an import.** The ring's on-board staging is used. If an export without hypnograms was imported, deep and REM minutes are mapped onto your Oura distribution after 21 nights.
 
 ## Scores
 
@@ -28,13 +54,17 @@ Calibration is only as good as its inputs. If the ring's input differs from what
 
 ## Steps and calories
 
-Oura's **Real Steps** is a machine-learning pedometer that classifies step patterns from accelerometer features. Those features are what the ring's `real_step` events carry, but decoding them needs Oura's model, so they aren't used here.
+Oura's **Real Steps** is a machine-learning pedometer. It reads gait features from the ring's `real_step` events (0x7e/0x7f): 27 quantised columns per window, which Oura's proprietary `steps_motion_decoder` turns into 11 gait features per 10 seconds. The column semantics aren't public, so the app doesn't decode them. It does count the packets, because the ring records them while you're stepping.
 
-**Steps without an import.** Steps come from minute-level MET values, through a cadence curve anchored on the CADENCE-Adults findings: about 100 steps/min at 3 METs and about 130 at 6. That's better than the earlier flat estimate, but still an estimate. Cycling or rowing can produce high METs with no steps.
+Independent validation found Oura's own step count correlates well at group level but with systematic individual bias (Kristiansson et al., 2023). Oura says Real Steps cut step counts by about 20% on average.
 
-**Steps with an import.** The export has Oura's minute-level MET series *and* its daily step counts. The app fits *your* steps-per-minute curve from those (box-constrained ridge regression with cross-validation) and reports the median daily error. On the synthetic test export, the error falls from about 22% to about 3%.
+The app's step estimate is built in layers; the most specific available one is used:
 
-**Active calories.** Calculated as Σ max(MET − 1, 0) × weight / 60. With an import, this also gets a per-user factor fitted to Oura's active calories.
+1. **Default.** Minute-level METs through a cadence curve anchored on CADENCE-Adults: about 100 steps/min at 3 METs and about 130 at 6.
+2. **With an Oura export.** Your own MET→steps curve, fitted to Oura's daily step counts and validated by cross-validation. On the synthetic test export, median daily error fell from about 22% to about 3%.
+3. **With your phone's steps (Health Connect).** Hourly step counts written by your phone's pedometer app become a personal answer key. The app fits a cadence curve plus steps per gait packet to hours when the ring was worn. Hours when the phone obviously stayed behind (its count far below what the ring's movement implies) are dropped. The result is used only if it beats layer 1 or 2 on held-out days.
+
+**Active calories:** Σ max(MET − 1, 0) × weight / 60. With an export, the app also fits a per-user factor to Oura's active calories.
 
 ## Daytime stress and resilience
 
@@ -60,7 +90,7 @@ Oura's Cardio Capacity uses a walking test. The app's options:
 
 ## What isn't reproduced
 
-- Oura's phone-side sleep staging and Real Steps models (proprietary).
+- Oura's own staging and Real Steps models (proprietary). The app approximates both: a personal staging model trained on your Oura stages, and steps calibrated to your Oura history and your phone.
 - Cardiovascular age.
 - Health Radar.
 - Automatic workout-type recognition.
@@ -69,6 +99,9 @@ Oura's Cardio Capacity uses a walking test. The app's options:
 
 - Oura support, *Readiness contributors*: windows and thresholds for each contributor; rating bands 85+ Optimal, 70–84 Good, 60–69 Fair.
 - Oura, *Innovating Health* white paper (2024): Daytime Stress and Resilience algorithms.
+- Altini & Kinnunen (2021), *Sensors* 21(13):4302: Oura's staging features and ablation.
+- Kristiansson et al. (2023), *BMC Med Res Methodol* 23:50: validation of Oura step count and energy expenditure.
+- open_oura `docs/algorithms/sleepnet.md` (why Oura's current staging model can't be used) and the `real_step` / `motion_period` / `hrv_event` decoders.
 - Oura API v2 OpenAPI spec: field names of the export (`daily_sleep`, `daily_readiness` incl. `sleep_regularity`, `daily_activity` incl. `met` / `target_calories`, sleep periods incl. `heart_rate` samples, `daily_stress`, `daily_resilience`, `vo2_max`).
 - open_oura, `docs/algorithms/score-weights.md`: recovered combiner weights and the calibration approach.
 - Tudor-Locke et al., CADENCE-Adults: walking cadence vs. METs.

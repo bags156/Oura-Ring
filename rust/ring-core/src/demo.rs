@@ -109,44 +109,6 @@ fn sleep_period_info_body(avg_hr: f64, motion: u8, asleep: bool, breath: f64) ->
     ]
 }
 
-/// 30-second sleep stage codes for one night: 1=deep 2=light 3=rem 4=awake,
-/// in ~90-minute cycles with more deep early and more REM late.
-fn night_stages(rng: &mut Rng, epochs: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(epochs);
-    // latency: 8–20 minutes awake
-    let latency = (16.0 + 8.0 * rng.f()) as usize * 2 / 2;
-    for _ in 0..latency.min(epochs) {
-        out.push(4);
-    }
-    let cycle = 180; // 90 min
-    while out.len() < epochs {
-        let i = out.len() - latency.min(out.len());
-        let pos = i % cycle;
-        let cycle_no = i / cycle;
-        let deep_len = 50usize.saturating_sub(cycle_no * 12);
-        let rem_len = 14 + cycle_no * 10;
-        let code = if pos < 20 {
-            2
-        } else if pos < 20 + deep_len {
-            1
-        } else if pos < cycle - rem_len {
-            2
-        } else {
-            3
-        };
-        // brief awakenings
-        let code = if rng.f() < 0.012 { 4 } else { code };
-        out.push(code);
-    }
-    // wake up at the end
-    let tail = 6.min(out.len());
-    let n = out.len();
-    for c in out.iter_mut().skip(n - tail) {
-        *c = 4;
-    }
-    out
-}
-
 fn phase_pages(codes: &[u8]) -> Vec<Vec<u8>> {
     // 52 epochs per page. The ring anchors the run to END at the pages' emission
     // and runs back 30 s an epoch, so drop the front remainder: the run must sit
@@ -211,15 +173,17 @@ pub fn write_demo_database(db_path: &str, days: u32, now_unix: i64, tz_hours: f6
         let rmssd = base_rmssd - if rough { 14.0 } else { 0.0 } + rng.n() * 4.0;
         let temp_dev = if rough { 0.45 } else { rng.n() * 0.12 };
 
-        // ---- night streams, every 5 minutes ----
-        let mut t = bed;
+        // ---- night streams: stages drive HR / HRV / movement (crate::synth) ----
+        let epochs = ((wake - bed) / 30) as usize;
+        let night = {
+            let mut u = || rng.f();
+            crate::synth::synth_night(&mut u, epochs, rhr, rmssd.max(12.0))
+        };
         let mut hrv_buf: Vec<(u8, u8)> = Vec::new();
-        while t < wake {
+        for (j, (&hr, &rm)) in night.hr5.iter().zip(&night.rmssd5).enumerate() {
+            let t = bed + j as i64 * 300;
             let frac = (t - bed) as f64 / (wake - bed) as f64;
-            // HR dips through the first half of the night then rises toward wake
-            let hr = rhr + 6.0 * (frac - 0.45).powi(2) * 4.0 + rng.n() * 1.5;
-            let rm = (rmssd + 10.0 * (0.5 - (frac - 0.4).abs()) + rng.n() * 6.0).max(8.0);
-            hrv_buf.push((hr.round() as u8, rm.round() as u8));
+            hrv_buf.push((hr.round().clamp(30.0, 200.0) as u8, rm.round().clamp(1.0, 250.0) as u8));
             if hrv_buf.len() == 6 {
                 let mut body = Vec::new();
                 for (h, r) in hrv_buf.drain(..) {
@@ -236,16 +200,37 @@ pub fn write_demo_database(db_path: &str, days: u32, now_unix: i64, tz_hours: f6
             events.push(ev(0x75, ds_of(t), temps_body(&[temp])));
             let r = 0.5 + rng.n() * 0.02;
             events.push(ev(0x8b, ds_of(t), spo2_r_body(&[r, r + 0.005, r - 0.004])));
-            let motion = if rng.f() < 0.08 { (rng.f() * 20.0) as u8 } else { (rng.f() * 2.0) as u8 };
+            // movement for this 5-minute block: 10 × 30-second levels (motion_period)
+            let lo = j * 10;
+            let hi = (lo + 10).min(epochs);
+            if lo < hi {
+                let levels: Vec<u8> = night.movement[lo..hi].iter().map(|c| c - 1).collect();
+                let last = levels.len() % 4;
+                let mut body = vec![((if last == 0 { 0 } else { last } as u8) << 4) & 0x30];
+                for quad in levels.chunks(4) {
+                    let mut byte = 0u8;
+                    for (k, l) in quad.iter().enumerate() {
+                        byte |= (l & 0x03) << (6 - 2 * k);
+                    }
+                    body.push(byte);
+                }
+                if last == 0 {
+                    // the header's 2-bit count can't say "4": end with an empty byte
+                    body.push(0);
+                }
+                events.push(ev(0x6b, ds_of(t + (hi - lo) as i64 * 30), body));
+            }
+            let motion = night.motion_seconds[lo.min(epochs.saturating_sub(1))..hi.max(lo + 1).min(epochs)].iter().copied().max().unwrap_or(0);
             events.push(ev(0x47, ds_of(t), vec![(0b010 << 5) | motion.min(31), 2, 1, 0x7f]));
             let breath = 14.0 + rng.n() * 0.6;
             events.push(ev(0x6a, ds_of(t) + 3, sleep_period_info_body(hr, motion, frac > 0.03, breath)));
-            t += 300;
         }
 
         // ---- ring hypnogram + bedtime window, emitted at wake ----
-        let epochs = ((wake - bed) / 30) as usize;
-        let codes = night_stages(&mut rng, epochs);
+        let codes = {
+            let mut u = || rng.f();
+            crate::synth::ring_view_of(&night.stages, &mut u)
+        };
         for page in phase_pages(&codes) {
             events.push(ev(0x5a, ds_of(wake), page));
         }

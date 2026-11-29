@@ -65,8 +65,10 @@ import io.github.bags156.oura.data.arr
 import io.github.bags156.oura.data.bool
 import io.github.bags156.oura.data.int
 import io.github.bags156.oura.data.num
+import io.github.bags156.oura.data.obj
 import io.github.bags156.oura.data.points
 import io.github.bags156.oura.health.HealthConnectExporter
+import io.github.bags156.oura.health.PhoneSteps
 import io.github.bags156.oura.ring.RingLog
 import io.github.bags156.oura.ring.RingManager
 import io.github.bags156.oura.ring.SyncScheduler
@@ -428,6 +430,7 @@ private fun share(context: Context, file: File, mime: String) {
 
 @Composable
 fun DataScreen(nav: Nav) {
+    val view by Repository.view.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = Repository.prefs
@@ -446,6 +449,21 @@ fun DataScreen(nav: Nav) {
             }
         } else {
             Actions.toast(context, "No Health Connect permissions granted")
+        }
+    }
+    var phoneStepsOn by remember { mutableStateOf(prefs.phoneSteps) }
+    val phoneStepsLauncher = rememberLauncherForActivityResult(PermissionController.createRequestPermissionResultContract()) { granted ->
+        if (PhoneSteps.permission in granted) {
+            prefs.phoneSteps = true
+            phoneStepsOn = true
+            scope.launch {
+                busy = "Reading your phone's steps…"
+                Repository.syncPhoneSteps(force = true)
+                Repository.refresh()
+                busy = null
+            }
+        } else {
+            Actions.toast(context, "Step permission not granted")
         }
     }
     val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
@@ -468,6 +486,30 @@ fun DataScreen(nav: Nav) {
                         })
                     }
                     if (prefs.lastHealthExportUnix > 0) Note("Last export ${Fmt.ago(prefs.lastHealthExportUnix)}")
+                }
+            }
+        }
+        if (hcAvailable) {
+            item {
+                SectionTitle("Step count")
+                Card {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Calibrate steps with your phone", style = MaterialTheme.typography.titleSmall)
+                            Note("Reads the steps your phone counts (Samsung Health, Google Fit or another app writing to Health Connect) and learns how the ring's movement maps to your real steps. Hours when the phone wasn't with you are ignored.")
+                        }
+                        Switch(checked = phoneStepsOn, onCheckedChange = { on ->
+                            if (on) phoneStepsLauncher.launch(setOf(PhoneSteps.permission))
+                            else { prefs.phoneSteps = false; phoneStepsOn = false; Repository.refreshAsync() }
+                        })
+                    }
+                    val ps = view?.calibration?.obj("phone_steps")
+                    when {
+                        !phoneStepsOn -> {}
+                        ps == null -> Note("Collecting: needs a week of days with the ring worn and phone steps recorded.")
+                        ps.bool("used") -> Note("In use: daily steps ±${Fmt.one(ps.num("mape"))}% vs. your phone on held-out days (was ±${Fmt.one(ps.num("base_mape"))}%), from ${Fmt.int(ps.num("hours"))} hours over ${Fmt.int(ps.num("days"))} days.")
+                        else -> Note("Not used yet: it doesn't beat the current estimate on held-out days (±${Fmt.one(ps.num("mape"))}% vs ±${Fmt.one(ps.num("base_mape"))}%).")
+                    }
                 }
             }
         }

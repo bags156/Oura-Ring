@@ -18,6 +18,7 @@ pub mod calib;
 pub mod demo;
 pub mod ext;
 pub mod history;
+pub mod staging;
 pub mod synth;
 pub mod journal;
 mod upstream;
@@ -52,6 +53,14 @@ pub fn app_view_json(db_path: String, journal_path: String, tz_hours: f64, max_d
         &view::ViewOptions { tz_hours, now_unix: now_unix_f(), max_days: max_days as usize },
     )
     .to_string()
+}
+
+/// One date's full day view (any date: the ring's data as of that day, else your
+/// imported Oura history). `ymd` is `YYYY-MM-DD`. Returns JSON (`empty: true` if
+/// there is no data for that date).
+#[uniffi::export]
+pub fn day_detail_json(db_path: String, journal_path: String, ymd: String, tz_hours: f64) -> String {
+    view::day_detail(std::path::Path::new(&db_path), &journal_path, &ymd, tz_hours, now_unix_f()).to_string()
 }
 
 /// Write `days` of synthetic history into `db_path` (a separate demo database).
@@ -99,6 +108,19 @@ pub fn oura_import(journal_path: String, db_path: String, file_path: String, tz_
     history::import(&journal_path, std::path::Path::new(&file_path), w, a, tz_hours, now_unix_f())
         .map(|v| v.to_string())
         .map_err(SyncError::Failed)
+}
+
+/// Store hourly step counts read from your phone (Health Connect, other apps' data):
+/// `[[hour_start_unix, steps], …]`. They calibrate the ring's step estimate.
+#[uniffi::export]
+pub fn journal_set_phone_steps(journal_path: String, hours_json: String) -> Result<u32, SyncError> {
+    let v: Value = serde_json::from_str(&hours_json).map_err(|e| SyncError::Failed(e.to_string()))?;
+    let hours: Vec<(i64, f64)> = v
+        .as_array()
+        .map(|a| a.iter().filter_map(|h| Some((h[0].as_i64()?, h[1].as_f64()?))).filter(|h| h.1 >= 0.0).collect())
+        .unwrap_or_default();
+    journal::set_phone_steps(&journal_path, &hours).map_err(sql_err)?;
+    Ok(hours.len() as u32)
 }
 
 /// Last import + calibration report (for the calibration screen).
@@ -312,7 +334,7 @@ mod tests {
         write_demo_export(zip.clone(), 200, 31, -6.0).unwrap();
         let rep: Value = serde_json::from_str(&oura_import(journal.clone(), db.clone(), zip, -6.0).unwrap()).unwrap();
         assert_eq!(rep["import"]["days"], 200, "{rep}");
-        let v: Value = serde_json::from_str(&app_view_json(db, journal.clone(), -6.0, 60)).unwrap();
+        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), -6.0, 60)).unwrap();
         let c = &v["calibration"];
         assert_eq!(c["active"], true, "{c}");
         for k in ["sleep", "readiness", "activity", "steps"] {
@@ -328,6 +350,22 @@ mod tests {
         assert!(v["trends"]["readiness"].as_array().unwrap().len() >= 200);
         assert_eq!(v["fitness"]["method"], "anchored", "{}", v["fitness"]);
         assert!(v["fitness"]["vo2max"].as_f64().unwrap() > 30.0);
+        // any date can be opened: a ring day as of that day, and an imported Oura day
+        let ring_day = days[5]["ymd"].as_str().unwrap().to_string();
+        let d: Value = serde_json::from_str(&day_detail_json(db.clone(), journal.clone(), ring_day.clone(), -6.0)).unwrap();
+        assert_eq!(d["ymd"], ring_day.as_str());
+        assert_eq!(d["source"], "ring", "{d}");
+        assert!(d["sleep"]["score"].is_number(), "{}", d["sleep"]);
+        let cal_days = v["calendar"].as_array().unwrap();
+        let old = cal_days.iter().find(|c| c[3] == "o" && c[1].is_number()).unwrap()[0].as_str().unwrap().to_string();
+        let d: Value = serde_json::from_str(&day_detail_json(db.clone(), journal.clone(), old.clone(), -6.0)).unwrap();
+        assert_eq!(d["source"], "oura", "{d}");
+        assert!(d["readiness"]["score"].is_number());
+        assert!(d["sleep"]["stages_5min"].as_array().unwrap().len() > 50, "{}", d["sleep"]);
+        assert!(d["sleep"]["hr"].as_array().unwrap().len() > 50);
+        assert_eq!(d["readiness"]["contributors"].as_array().unwrap().len(), 9);
+        let none: Value = serde_json::from_str(&day_detail_json(db.clone(), journal.clone(), "2001-01-01".into(), -6.0)).unwrap();
+        assert_eq!(none["empty"], true);
         let st: Value = serde_json::from_str(&oura_history_status(journal.clone())).unwrap();
         assert_eq!(st["calibration"]["available"], true);
         oura_history_clear(journal.clone()).unwrap();

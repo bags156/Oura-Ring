@@ -10,7 +10,7 @@ It builds on [open_oura](https://github.com/Th0rgal/open_oura) and [open_health]
 
 | | Oura app | This app |
 |---|---|---|
-| Sleep: stages, hypnogram, total/efficiency/latency, restfulness, timing | ✅ | ✅ uses the ring's own on-device staging |
+| Sleep: stages, hypnogram, total/efficiency/latency, restfulness, timing | ✅ | ✅ ring's on-device staging, or a **personal staging model trained on your Oura hypnograms** |
 | Sleep score (7 contributors) | ✅ | ✅ same contributors; curves and weights **calibrated to your own Oura history** (see [Accuracy](#accuracy)) |
 | Readiness score (9 contributors, incl. sleep regularity) | ✅ | ✅ same contributors and Oura's published thresholds; calibrated to your history |
 | Activity score, goal, steps, calories, distance, MET timeline, inactivity | ✅ | ✅ calibrated; steps from a per-user model fitted to your Oura step counts (≈ without an import) |
@@ -27,6 +27,7 @@ It builds on [open_oura](https://github.com/Th0rgal/open_oura) and [open_health]
 | Workout auto-detection | ✅ (cloud ML) | ≈ detects activity bouts; you choose the type |
 | Tags, rest mode | ✅ | ✅ |
 | Trends (7/30/90 days, 1 year) | ✅ | ✅ 18 metrics, including imported Oura history |
+| Browse back to any date (calendar) | ✅ | ✅ ring days scored as of that day; imported days show Oura's own scores and hypnogram |
 | Battery, find my ring / case | ✅ | ✅ (signal-strength finder) |
 | Measurement settings (daytime HR, SpO₂, steps, workout HR) | ✅ | ✅ |
 | Health Connect | ✅ | ✅ write-only, 11 data types |
@@ -73,6 +74,8 @@ The ring measures heart beats, HRV, temperature, SpO₂, movement and its own sl
 - **Import your Oura export** (Ring → *Oura history & calibration*). Every day in it pairs Oura's raw metrics with Oura's own sub-scores and scores. The app fits, per contributor, an isotonic / binned / linear curve from the raw metric to *your* Oura sub-score, re-fits the combiner weights, learns your activity-goal rule, a steps-per-minute model from your MET minutes to Oura's step counts, a calorie factor, your typical stressed/restored minutes, your resilience level cut-points, your VO₂ max anchor, and your deep/REM distribution.
 - A fitted curve is used only if it beats the built-in curve on your own history under blocked cross-validation, and the screen shows each score's held-out error before and after (e.g. *Sleep score ±0.5 pts · was ±5.7*).
 - Baselines (resting HR, HRV balance, sleep and activity balance) are mature on the first night, and Trends reach back a year.
+
+Sleep stages: the import also trains a **personal staging model** on Oura's own hypnograms of your nights (from the 5-minute HR/HRV and 30-second movement the ring measures), shown with its agreement on held-out nights. Steps can additionally be calibrated against your phone's step count via Health Connect.
 
 What calibration can't fix: it reproduces Oura's **scoring** from the same inputs. Where the ring's on-board result differs from what Oura's phone software would have produced — chiefly sleep staging and Oura's Real Steps model, both proprietary and not used here — the app aligns deep/REM minutes to your Oura distribution after three weeks, and steps to your Oura history, but per-night differences remain. Details and sources per metric: [docs/ACCURACY.md](docs/ACCURACY.md).
 

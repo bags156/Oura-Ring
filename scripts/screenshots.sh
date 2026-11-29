@@ -96,6 +96,15 @@ done
 launch --es demo 1 --ei day 9
 shoot 04-today-rough-day 6
 
+# browsing back: the calendar, and a day from the imported Oura history
+launch --es demo 1 --es screen calendar
+shoot 06-calendar 8
+launch --es demo 1 --ei daysago 80
+shoot 06-oura-history-day 10
+scroll_down; shoot 06-oura-history-day-2 2
+launch --es demo 1 --ei daysago 80 --es tab sleep
+shoot 06-oura-history-sleep 10
+
 # Oura history & calibration (demo mode imports a synthetic Oura export)
 launch --es demo 1 --es screen calibration
 shoot 05-calibration 8

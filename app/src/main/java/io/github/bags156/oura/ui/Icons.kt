@@ -44,6 +44,7 @@ object AppIcons {
     val Tag = line("M3,12 L12,3 L20,3 L20,11 L11,20 Z", "M16,7 L16.01,7")
     val Info = line("M12,3 A9,9 0 1,1 11.99,3 Z", "M12,11 L12,16", "M12,8 L12.01,8")
     val Check = line("M5,12.5 L10,17 L19,7")
+    val Calendar = line("M4,6 L20,6 L20,20 L4,20 Z", "M4,10 L20,10", "M8,3.5 L8,7.5", "M16,3.5 L16,7.5")
     val Moon = Sleep
     val Bolt = line("M13,3 L5,14 L12,14 L11,21 L19,10 L12,10 Z")
     val Thermometer = line("M10,4 A2,2 0 0,1 14,4 L14,14 A4,4 0 1,1 10,14 Z")

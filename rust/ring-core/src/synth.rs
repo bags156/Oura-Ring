@@ -24,6 +24,129 @@ impl Rng {
     }
 }
 
+/// One synthetic night with physiology tied to the stages: deep sleep lowers heart
+/// rate and raises HRV, REM raises and destabilises heart rate with lower HRV and
+/// near-total stillness, wake brings movement and a higher heart rate. Used by the
+/// synthetic Oura export and by the demo ring database, so a staging model trained
+/// on one has something real to find in the other.
+pub struct SynthNight {
+    /// 30-second stages: 1 deep, 2 light, 3 REM, 4 awake
+    pub stages: Vec<u8>,
+    /// 5-minute heart rate and RMSSD
+    pub hr5: Vec<f64>,
+    pub rmssd5: Vec<f64>,
+    /// 30-second movement class (1–4) and the ring's motion-seconds for it
+    pub movement: Vec<u8>,
+    pub motion_seconds: Vec<u8>,
+}
+
+pub fn synth_night(u: &mut dyn FnMut() -> f64, epochs: usize, rhr: f64, rmssd: f64) -> SynthNight {
+    let n = |u: &mut dyn FnMut() -> f64| {
+        let (a, b) = (u().max(1e-12), u());
+        (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+    };
+    // hypnogram: latency, ~90-minute cycles (deep early, REM late), brief awakenings
+    let mut stages = Vec::with_capacity(epochs);
+    let latency = (16.0 + 14.0 * u()) as usize;
+    stages.extend(std::iter::repeat_n(4u8, latency.min(epochs)));
+    let mut cycle_no = 0usize;
+    while stages.len() < epochs {
+        let cycle = (170.0 + 40.0 * u()) as usize;
+        let deep = ((60.0 - 15.0 * cycle_no as f64) * (0.7 + 0.6 * u())).max(0.0) as usize;
+        let rem = ((12.0 + 12.0 * cycle_no as f64) * (0.7 + 0.6 * u())) as usize;
+        let light_a = (14.0 + 12.0 * u()) as usize;
+        for pos in 0..cycle {
+            let c = if pos < light_a {
+                2
+            } else if pos < light_a + deep {
+                1
+            } else if pos < cycle.saturating_sub(rem) {
+                2
+            } else {
+                3
+            };
+            stages.push(c);
+        }
+        cycle_no += 1;
+    }
+    stages.truncate(epochs);
+    let mut k = latency;
+    while k < epochs {
+        if u() < 0.006 {
+            let len = 1 + (u() * 6.0) as usize;
+            for s in stages.iter_mut().skip(k).take(len) {
+                *s = 4;
+            }
+            k += len;
+        }
+        k += 1;
+    }
+    let tail = (2.0 + u() * 6.0) as usize;
+    for s in stages.iter_mut().rev().take(tail) {
+        *s = 4;
+    }
+    // per-epoch latent physiology
+    let mut hr_e = Vec::with_capacity(epochs);
+    let mut lr_e = Vec::with_capacity(epochs);
+    let mut movement = Vec::with_capacity(epochs);
+    let mut motion_seconds = Vec::with_capacity(epochs);
+    let mut drift = 0.0;
+    for (i, &c) in stages.iter().enumerate() {
+        let frac = i as f64 / epochs.max(1) as f64;
+        drift = 0.98 * drift + 0.25 * n(u);
+        let trend = 5.0 * (frac - 0.45).powi(2) * 4.0;
+        let (dh, dl, sd) = match c {
+            1 => (-3.5, 0.28, 0.6),
+            2 => (0.0, 0.0, 1.0),
+            3 => (3.5, -0.18, 2.6),
+            _ => (8.0, -0.32, 2.0),
+        };
+        hr_e.push(rhr + trend + dh + sd * n(u) + drift);
+        lr_e.push(rmssd.ln() + dl + 0.12 * n(u));
+        let r = u();
+        let (p2, p3, p4) = match c {
+            1 => (0.008, 0.002, 0.0),
+            2 => (0.05, 0.02, 0.004),
+            3 => (0.025, 0.006, 0.0),
+            _ => (0.25, 0.15, 0.08),
+        };
+        let m = if r < p4 { 4 } else if r < p4 + p3 { 3 } else if r < p4 + p3 + p2 { 2 } else { 1 };
+        movement.push(m);
+        motion_seconds.push(match m {
+            1 => 0,
+            2 => 1 + (u() * 3.0) as u8,
+            3 => 4 + (u() * 7.0) as u8,
+            _ => 11 + (u() * 19.0) as u8,
+        });
+    }
+    let mut hr5 = Vec::new();
+    let mut rmssd5 = Vec::new();
+    for chunk in (0..epochs).collect::<Vec<_>>().chunks(10) {
+        let h = chunk.iter().map(|&i| hr_e[i]).sum::<f64>() / chunk.len() as f64;
+        let l = chunk.iter().map(|&i| lr_e[i]).sum::<f64>() / chunk.len() as f64;
+        hr5.push((h + 0.4 * n(u)).round());
+        rmssd5.push((l.exp() + 2.0 * n(u)).max(6.0).round());
+    }
+    SynthNight { stages, hr5, rmssd5, movement, motion_seconds }
+}
+
+/// The ring's own on-board staging, simulated: it agrees with the "true" stages
+/// only partly (it confuses deep and REM with light sleep), so demo mode shows
+/// what a personal model can add.
+pub fn ring_view_of(stages: &[u8], u: &mut dyn FnMut() -> f64) -> Vec<u8> {
+    let mut out = stages.to_vec();
+    for block in out.chunks_mut(10) {
+        if u() < 0.35 {
+            for c in block.iter_mut() {
+                if *c == 1 || *c == 3 {
+                    *c = 2;
+                }
+            }
+        }
+    }
+    out
+}
+
 const TRUE_CADENCE: [f64; 12] = [
     0.0, 8.0, 30.0, 55.0, 80.0, 98.0, 108.0, 118.0, 126.0, 140.0, 150.0, 155.0,
 ];
@@ -238,6 +361,7 @@ fn apply_truth(days: &mut [Day], score: &str, rng: &mut Rng) {
 struct Raw {
     met: Vec<f64>,
     hr: Vec<f64>,
+    night: SynthNight,
     bed_start_naive: f64,
     bed_end_naive: f64,
     nap: bool,
@@ -300,45 +424,32 @@ pub fn write_export(
         };
         let bed_h = 23.1 + 0.5 * rng.n() + if weekend { 0.6 } else { 0.0 };
         let in_bed = (470.0 + 35.0 * rng.n()).clamp(300.0, 620.0);
-        let eff = (89.0 + 3.5 * rng.n() - if ill { 4.0 } else { 0.0 }).clamp(70.0, 97.0);
-        let total = in_bed * eff / 100.0;
-        let deep = (72.0 + 16.0 * rng.n()).clamp(20.0, 130.0);
-        let rem = (96.0 + 18.0 * rng.n()).clamp(30.0, 150.0);
+        let base_rhr = 52.0 + 2.0 * rng.n() + if ill { 5.0 } else { 0.0 };
+        let base_rmssd = (58.0 + 8.0 * rng.n() - if ill { 12.0 } else { 0.0 }).max(15.0);
+        let night = {
+            let mut u = || rng.u();
+            synth_night(&mut u, (in_bed * 2.0) as usize, base_rhr, base_rmssd)
+        };
+        let count = |c: u8| night.stages.iter().filter(|&&x| x == c).count() as f64 * 0.5;
+        let (deep, light, rem, awake) = (count(1), count(2), count(3), count(4));
+        let total = deep + light + rem;
         d.in_bed_min = Some(in_bed.round());
-        d.total_sleep_min = Some(total.round());
-        d.efficiency = Some(eff.round());
-        d.deep_min = Some(deep.round());
-        d.rem_min = Some(rem.round());
-        d.light_min = Some((total - deep - rem).max(0.0).round());
-        d.awake_min = Some((in_bed - total).round());
-        d.latency_min = Some((11.0 + 6.0 * rng.n()).clamp(1.0, 60.0).round());
+        d.total_sleep_min = Some(total);
+        d.efficiency = Some((total / in_bed * 100.0).round());
+        d.deep_min = Some(deep);
+        d.rem_min = Some(rem);
+        d.light_min = Some(light);
+        d.awake_min = Some(awake);
+        d.latency_min = Some(night.stages.iter().position(|&c| c != 4).unwrap_or(0) as f64 * 0.5);
         let bed_start_naive = (day - 1) as f64 * 86_400.0 + bed_h * 3600.0;
         let bed_end_naive = bed_start_naive + in_bed * 60.0;
         d.bed_start_h = Some(if bed_h < 12.0 { bed_h + 24.0 } else { bed_h });
         d.bed_end_h = Some((bed_end_naive.rem_euclid(86_400.0)) / 3600.0);
-        let low = (52.0 + 2.0 * rng.n() + if ill { 5.0 } else { 0.0 }).round();
-        d.lowest_hr = Some(low);
-        d.avg_hrv = Some(
-            (58.0 + 8.0 * rng.n() - 2.0 * (low - 52.0))
-                .max(12.0)
-                .round(),
-        );
+        d.lowest_hr = night.hr5.iter().copied().reduce(f64::min);
+        d.avg_hrv = Some((night.rmssd5.iter().sum::<f64>() / night.rmssd5.len().max(1) as f64).round());
         d.temp_dev = Some(((0.15 * rng.n() + if ill { 0.7 } else { 0.0 }) * 100.0).round() / 100.0);
         d.breath = Some((14.5 + 0.6 * rng.n()).max(8.0));
-        // overnight HR every 5 min: falls to the low point, then drifts up
-        let n5 = (in_bed / 5.0) as usize;
-        let low_at = (0.25 + 0.35 * rng.u()) * n5 as f64;
-        let hr: Vec<f64> = (0..n5)
-            .map(|i| {
-                let i = i as f64;
-                let v = if i < low_at {
-                    low + 10.0 * (1.0 - i / low_at)
-                } else {
-                    low + 4.0 * (i - low_at) / (n5 as f64 - low_at).max(1.0)
-                };
-                (v + 0.8 * rng.n()).round()
-            })
-            .collect();
+        let hr = night.hr5.clone();
         for (k, tol) in calib::RECOVERY_TOLS.iter().enumerate() {
             let pts: Vec<(f64, f64)> = hr
                 .iter()
@@ -432,6 +543,7 @@ pub fn write_export(
         raws.push(Raw {
             met,
             hr,
+            night,
             bed_start_naive,
             bed_end_naive,
             nap: rng.u() < 0.08,
@@ -521,7 +633,7 @@ pub fn write_export(
         "id;contributors;day;score;temperature_deviation;temperature_trend_deviation;timestamp\n",
     );
     let mut act_csv = String::from("id;class_5_min;score;active_calories;average_met_minutes;contributors;high_activity_met_minutes;high_activity_time;inactivity_alerts;medium_activity_met_minutes;medium_activity_time;met;sedentary_time;steps;target_calories;total_calories;day;timestamp\n");
-    let mut model_csv = String::from("id;average_breath;average_heart_rate;average_hrv;awake_time;bedtime_end;bedtime_start;day;deep_sleep_duration;efficiency;heart_rate;latency;light_sleep_duration;lowest_heart_rate;readiness;rem_sleep_duration;time_in_bed;total_sleep_duration;type\n");
+    let mut model_csv = String::from("id;average_breath;average_heart_rate;average_hrv;awake_time;bedtime_end;bedtime_start;day;deep_sleep_duration;efficiency;heart_rate;latency;light_sleep_duration;lowest_heart_rate;readiness;rem_sleep_duration;time_in_bed;total_sleep_duration;type;hrv;movement_30_sec;sleep_phase_30_sec;sleep_phase_5_min\n");
     let mut stress_csv = String::from("id;day;day_summary;recovery_high;stress_high\n");
     let mut res_csv = String::from("id;contributors;day;level\n");
     let mut vo2_csv = String::from("id;day;timestamp;vo2_max\n");
@@ -570,7 +682,7 @@ pub fn write_export(
         let readiness = json!({ "score": d.readiness_score, "temperature_deviation": d.temp_dev });
         let s = |m: Option<f64>| m.map(|m| (m * 60.0).to_string()).unwrap_or_default();
         model_csv += &format!(
-            "m{i};{};{};{};{};{};{};{date};{};{};{};{};{};{};{};{};{};{};long_sleep\n",
+            "m{i};{};{};{};{};{};{};{date};{};{};{};{};{};{};{};{};{};{};long_sleep;{};{};{};{}\n",
             opt(d.breath.map(|b| (b * 10.0).round() / 10.0)),
             d.lowest_hr.map(|l| l + 6.0).unwrap_or(0.0),
             opt(d.avg_hrv),
@@ -587,11 +699,19 @@ pub fn write_export(
             s(d.rem_min),
             s(d.in_bed_min),
             s(d.total_sleep_min),
+            q(&json!({ "interval": 300.0, "items": r.night.rmssd5, "timestamp": iso(r.bed_start_naive, tz_hours) }).to_string()),
+            r.night.movement.iter().map(|c| char::from(b'0' + c)).collect::<String>(),
+            r.night.stages.iter().map(|c| char::from(b'0' + c)).collect::<String>(),
+            r.night.stages.chunks(10).map(|b| {
+                let mut n = [0usize; 5];
+                for &c in b { n[c as usize] += 1; }
+                char::from(b'0' + (1..=4).max_by_key(|&c| n[c]).unwrap_or(2) as u8)
+            }).collect::<String>(),
         );
         if r.nap {
             let nap_start = d.day as f64 * 86_400.0 + 14.5 * 3600.0;
             model_csv += &format!(
-                "n{i};;;;300;{};{};{date};300;80;;300;900;60;;0;1500;1200;sleep\n",
+                "n{i};;;;300;{};{};{date};300;80;;300;900;60;;0;1500;1200;sleep;;;;\n",
                 iso(nap_start + 1500.0, tz_hours),
                 iso(nap_start, tz_hours)
             );
@@ -701,6 +821,14 @@ mod tests {
         // the recovery tolerance the truth used (4 bpm) is the one picked
         let ri = &cal.contributors["readiness.recovery_index"];
         assert_eq!(ri.drivers, vec!["recovery_h_4"]);
+        // the personal staging model learns Oura's staging of these nights
+        let st = history::status(j);
+        let m = &st["staging"];
+        assert_eq!(m["available"], true, "{st}");
+        assert!(m["accuracy"].as_f64().unwrap() > 0.7, "{m}");
+        assert!(m["accuracy"].as_f64().unwrap() > m["baseline_accuracy"].as_f64().unwrap() + 0.1, "{m}");
+        assert!(m["kappa"].as_f64().unwrap() > 0.5, "{m}");
+        assert_eq!(st["staging_used"], true);
         // re-import is idempotent
         let again = history::import(j, &zip, 78.0, 34.0, -6.0, 1.7e9).unwrap();
         assert_eq!(again["import"]["workouts_added"], 0);

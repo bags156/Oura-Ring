@@ -55,16 +55,19 @@ fun DayHeader(nav: Nav, view: AppView?, showSync: Boolean = true) {
     val context = LocalContext.current
     val gate = rememberBluetoothGate()
     Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = { nav.older(view) }, enabled = view != null && nav.dayIndex < (view.days.size - 1)) {
+        IconButton(onClick = { nav.older(view) }, enabled = view != null) {
             Icon(AppIcons.Back, "Previous day", tint = Palette.TextDim)
         }
         Text(
-            day?.let { Fmt.dayTitle(it.ymd) } ?: "Today",
+            nav.loadingDate?.let { Fmt.dayTitle(it) } ?: day?.let { Fmt.dayTitle(it.ymd) } ?: "Today",
             style = MaterialTheme.typography.headlineSmall,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).clickable { nav.push(Screen.Calendar) },
         )
-        IconButton(onClick = { nav.newer() }, enabled = nav.dayIndex > 0) {
+        IconButton(onClick = { nav.newer(view) }, enabled = nav.canGoNewer()) {
             Icon(AppIcons.Forward, "Next day", tint = Palette.TextDim)
+        }
+        IconButton(onClick = { nav.push(Screen.Calendar) }) {
+            Icon(AppIcons.Calendar, "Calendar", tint = Palette.TextDim)
         }
         if (showSync) {
             IconButton(onClick = { gate { Actions.syncNow(context) } }, enabled = !activity.busy) {
@@ -73,6 +76,29 @@ fun DayHeader(nav: Nav, view: AppView?, showSync: Boolean = true) {
         }
     }
     SyncStatusLine()
+    ArchiveNote(nav)
+}
+
+/** Where an older day's data comes from, and the way back to today. */
+@Composable
+fun ArchiveNote(nav: Nav) {
+    val a = nav.archive
+    val loading = nav.loadingDate
+    if (a == null && loading == null) return
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
+        Text(
+            when {
+                loading != null -> "Loading…"
+                a?.empty == true -> "No data for this date."
+                a?.source == "oura" -> "From your imported Oura history — Oura's own scores and stages."
+                else -> "Scored as of this day."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = Palette.TextDim,
+            modifier = Modifier.weight(1f),
+        )
+        Pill("Today", Palette.Readiness) { nav.today() }
+    }
 }
 
 /** The small "‹ Fri, Nov 27 ›" switcher used inside detail screens. */
@@ -80,11 +106,16 @@ fun DayHeader(nav: Nav, view: AppView?, showSync: Boolean = true) {
 fun DayPager(nav: Nav, view: AppView?) {
     val day = nav.day(view)
     Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-        IconButton(onClick = { nav.older(view) }, enabled = view != null && nav.dayIndex < (view.days.size - 1)) {
+        IconButton(onClick = { nav.older(view) }, enabled = view != null) {
             Icon(AppIcons.Back, "Previous day", tint = Palette.TextDim)
         }
-        Text(day?.let { Fmt.dayTitle(it.ymd) } ?: "—", style = MaterialTheme.typography.titleMedium, color = Palette.TextDim)
-        IconButton(onClick = { nav.newer() }, enabled = nav.dayIndex > 0) {
+        Text(
+            nav.loadingDate?.let { Fmt.dayTitle(it) } ?: day?.let { Fmt.dayTitle(it.ymd) } ?: "—",
+            style = MaterialTheme.typography.titleMedium,
+            color = Palette.TextDim,
+            modifier = Modifier.clickable { nav.push(Screen.Calendar) },
+        )
+        IconButton(onClick = { nav.newer(view) }, enabled = nav.canGoNewer()) {
             Icon(AppIcons.Forward, "Next day", tint = Palette.TextDim)
         }
     }

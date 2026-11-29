@@ -3,6 +3,7 @@ package io.github.bags156.oura.data
 import android.content.Context
 import android.net.Uri
 import io.github.bags156.oura.core.appViewJson
+import io.github.bags156.oura.core.dayDetailJson
 import io.github.bags156.oura.core.getProfileJson
 import io.github.bags156.oura.core.journalGetSetting
 import io.github.bags156.oura.core.journalSetSetting
@@ -77,8 +78,18 @@ object Repository {
 
     fun tzHours(): Double = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 3_600_000.0
 
+    /** Pull the phone's step counts from Health Connect (at most every 3 hours). */
+    suspend fun syncPhoneSteps(force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!prefs.phoneSteps || prefs.demoMode) return@withContext
+        val now = System.currentTimeMillis() / 1000
+        if (!force && now - prefs.lastPhoneStepsUnix < 3 * 3600) return@withContext
+        val n = runCatching { io.github.bags156.oura.health.PhoneSteps.sync(app, realJournalPath) }.getOrDefault(-1)
+        if (n >= 0) prefs.lastPhoneStepsUnix = now
+    }
+
     /** Recompute the view model from the database (off the main thread). */
     suspend fun refresh() = withContext(Dispatchers.Default) {
+        runCatching { syncPhoneSteps() }
         refreshLock.withLock {
             _refreshing.value = true
             try {
@@ -136,6 +147,11 @@ object Repository {
         writeDemoExport(zip.path, 240u, 46u, tzHours())
         ouraImport(journalPath, dbPath, zip.path, tzHours())
         zip.delete()
+    }
+
+    /** Any date's day view (the ring's data as of that day, or your Oura history). */
+    suspend fun dayDetail(ymd: String): DayView = withContext(Dispatchers.Default) {
+        DayView(runCatching { JSONObject(dayDetailJson(dbPath, journalPath, ymd, tzHours())) }.getOrDefault(JSONObject().put("ymd", ymd).put("empty", true)))
     }
 
     // Oura history import + calibration ----------------------------------------

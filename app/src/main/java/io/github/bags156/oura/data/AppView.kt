@@ -147,6 +147,10 @@ class DayView(val j: JSONObject) {
     val heartHours: List<JSONObject> get() = j.arr("heart_hours").objects()
     val workouts: List<Workout> get() = j.arr("workouts").objects().map(::Workout)
     val tags: List<JSONObject> get() = j.arr("tags").objects()
+    /** "ring" (this app's data), "oura" (imported Oura history), or "" for recent days */
+    val source: String get() = j.optString("source")
+    /** No data for this date */
+    val empty: Boolean get() = j.bool("empty")
 }
 
 class AppView(val j: JSONObject) {
@@ -173,6 +177,15 @@ class AppView(val j: JSONObject) {
     }
     val goals: JSONObject? get() = j.obj("goals")
     val calibration: JSONObject? get() = j.obj("calibration")
+    /** Every date with data: ymd → (readiness, sleep, from Oura history) */
+    val calendar: Map<String, Triple<Double?, Double?, Boolean>> by lazy {
+        val a = j.arr("calendar")
+        if (a == null) emptyMap() else (0 until a.length()).mapNotNull { i ->
+            val e = a.optJSONArray(i) ?: return@mapNotNull null
+            val num = { k: Int -> if (e.isNull(k)) null else e.optDouble(k).takeIf { !it.isNaN() } }
+            e.optString(0) to Triple(num(1), num(2), e.optString(3) == "o")
+        }.toMap()
+    }
     val history: JSONObject? get() = j.obj("history")
 
     fun trend(key: String): List<Pair<String, Double>> {

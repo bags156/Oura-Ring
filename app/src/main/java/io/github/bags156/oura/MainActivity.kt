@@ -54,6 +54,9 @@ class MainActivity : ComponentActivity() {
             nav.dayIndex = i.getIntExtra("day", 0)
             nav.dayChosen = true
         }
+        if (i.hasExtra("daysago")) {
+            nav.pendingDate = java.time.LocalDate.now().minusDays(i.getIntExtra("daysago", 0).toLong()).toString()
+        }
         when (i.getStringExtra("screen")) {
             "readiness" -> nav.push(Screen.Readiness)
             "heart" -> nav.push(Screen.Heart)
@@ -72,6 +75,7 @@ class MainActivity : ComponentActivity() {
             "pair" -> nav.push(Screen.Pair)
             "sync" -> nav.push(Screen.BackgroundSync)
             "calibration" -> nav.push(Screen.Calibration)
+            "calendar" -> nav.push(Screen.Calendar)
             "diagnostics" -> nav.push(Screen.Diagnostics)
         }
     }

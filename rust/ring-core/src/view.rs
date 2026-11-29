@@ -367,6 +367,164 @@ fn load_temps(
     out
 }
 
+/// Ring-computed 5-minute heart rate and RMSSD (`hrv_event`): `(unix, bpm, ms)`.
+/// Each packet's samples end at the packet's timestamp, 5 minutes apart.
+fn load_hrv5(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_unix: f64) -> Vec<(f64, f64, f64)> {
+    let mut out = Vec::new();
+    let Ok(mut st) = conn.prepare(
+        "SELECT ring_timestamp, captured_unix, decoded_json FROM events
+         WHERE name = 'hrv_event' AND decoded_json IS NOT NULL",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))) else {
+        return out;
+    };
+    for (ds, cu, js) in rows.flatten() {
+        let t = clock.unix_s(ds, cu);
+        if !plausible(t, now) || t < since_unix {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&js) else { continue };
+        let (Some(hr), Some(rm)) = (v["hr_bpm"].as_array(), v["rmssd_ms"].as_array()) else { continue };
+        let n = hr.len().min(rm.len());
+        for i in 0..n {
+            let (Some(h), Some(r)) = (hr[i].as_f64(), rm[i].as_f64()) else { continue };
+            if (30.0..=200.0).contains(&h) && (1.0..=300.0).contains(&r) {
+                out.push((t - (n - 1 - i) as f64 * 300.0, h, r));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// Times of the ring's `real_step` gait packets (Oura's Real Steps input; recorded
+/// when the REAL_STEPS feature is on). Used only as a count per hour/day.
+fn load_gait_times(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_unix: f64) -> Vec<f64> {
+    let Ok(mut st) = conn.prepare(
+        "SELECT ring_timestamp, captured_unix FROM events WHERE name = 'real_step_event_feature_1'",
+    ) else {
+        return vec![];
+    };
+    let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) else { return vec![] };
+    let mut out: Vec<f64> = rows
+        .flatten()
+        .map(|(ds, cu)| clock.unix_s(ds, cu))
+        .filter(|t| plausible(*t, now) && *t >= since_unix)
+        .collect();
+    out.sort_by(|a, b| a.total_cmp(b));
+    out
+}
+
+/// Ring motion per 30-second epoch: `motion_period` levels (0–3), else
+/// `motion_event` motion-seconds. `(epoch start unix, amount)`.
+fn load_motion30(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_unix: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for (name, levels) in [("motion_period", true), ("motion_event", false)] {
+        let Ok(mut st) = conn.prepare(
+            "SELECT ring_timestamp, captured_unix, decoded_json FROM events
+             WHERE name = ?1 AND decoded_json IS NOT NULL",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = st.query_map([name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))) else {
+            continue;
+        };
+        for (ds, cu, js) in rows.flatten() {
+            let t = clock.unix_s(ds, cu);
+            if !plausible(t, now) || t < since_unix {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&js) else { continue };
+            if levels {
+                if let Some(l) = v["motion_levels"].as_array() {
+                    let n = l.len();
+                    for (i, x) in l.iter().enumerate() {
+                        if let Some(x) = x.as_f64() {
+                            out.push((t - (n - i) as f64 * 30.0, x));
+                        }
+                    }
+                }
+            } else if let Some(m) = v["motion_seconds"].as_f64() {
+                out.push((t, m));
+            }
+        }
+        if !out.is_empty() {
+            break; // motion_period is the finer stream; use motion_event only without it
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// Per-epoch motion amounts for a night (max within each 30 s; nearest within
+/// 2.5 min otherwise; 0 with no data).
+fn night_motion(m: &[(f64, f64)], start: f64, epochs: usize) -> Vec<f64> {
+    let lo = m.partition_point(|p| p.0 < start - 150.0);
+    let hi = m.partition_point(|p| p.0 < start + epochs as f64 * 30.0 + 150.0);
+    let pts = &m[lo..hi];
+    (0..epochs)
+        .map(|k| {
+            let (a, b) = (start + k as f64 * 30.0, start + (k + 1) as f64 * 30.0);
+            let inside: Vec<f64> = pts.iter().filter(|p| p.0 >= a && p.0 < b).map(|p| p.1).collect();
+            if let Some(mx) = inside.iter().copied().reduce(f64::max) {
+                return mx;
+            }
+            pts.iter()
+                .filter(|p| (p.0 - (a + 15.0)).abs() <= 150.0)
+                .min_by(|x, y| (x.0 - a).abs().total_cmp(&(y.0 - a).abs()))
+                .map(|p| p.1)
+                .unwrap_or(0.0)
+        })
+        .collect()
+}
+
+/// Stage statistics from 30-second codes (1 deep, 2 light, 3 REM, 4 awake).
+struct StageStats {
+    deep: f64,
+    light: f64,
+    rem: f64,
+    awake: f64,
+    latency: f64,
+    waso: f64,
+    awakenings: f64,
+}
+
+fn stage_stats(codes: &[u8]) -> StageStats {
+    let c = |x: u8| codes.iter().filter(|&&v| v == x).count() as f64 * 0.5;
+    let onset = codes.iter().position(|&v| v != 4).unwrap_or(codes.len());
+    let last_sleep = codes.iter().rposition(|&v| v != 4).unwrap_or(0);
+    let mid = if onset <= last_sleep { &codes[onset..=last_sleep] } else { &[][..] };
+    let waso = mid.iter().filter(|&&v| v == 4).count() as f64 * 0.5;
+    let mut awakenings = 0.0;
+    let mut run = 0;
+    for &v in mid {
+        if v == 4 {
+            run += 1;
+            if run == 2 {
+                awakenings += 1.0; // a minute or more awake
+            }
+        } else {
+            run = 0;
+        }
+    }
+    StageStats { deep: c(1), light: c(2), rem: c(3), awake: c(4), latency: onset as f64 * 0.5, waso, awakenings }
+}
+
+fn stages_5min(codes: &[u8]) -> Vec<u8> {
+    codes
+        .chunks(10)
+        .map(|b| {
+            let mut n = [0usize; 5];
+            for &c in b {
+                n[(c as usize).min(4)] += 1;
+            }
+            (1..=4).max_by_key(|&c| n[c]).unwrap_or(2) as u8
+        })
+        .collect()
+}
+
 // ── nights ───────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Default)]
@@ -397,6 +555,8 @@ struct NightRec {
     score: Option<f64>,
     temp_dev: Option<f64>,
     recovery_h: [Option<f64>; 4],
+    /// stages from your personal model (trained on your Oura history), if used
+    model_stages: Option<Vec<u8>>,
 }
 
 fn f(v: &Value) -> Option<f64> {
@@ -517,6 +677,8 @@ fn activity_days(
     height_m: Option<f64>,
     cadence: &[f64],
     kcal_factor: f64,
+    gait_per_day: &HashMap<i64, f64>,
+    per_gait: f64,
 ) -> BTreeMap<i64, ActivityDay> {
     let asleep_local: Vec<(i64, i64)> = sleep_windows
         .iter()
@@ -607,9 +769,10 @@ fn activity_days(
                 .map(|i| (c[i] > 0).then(|| round1(s[i] / c[i] as f64)))
                 .collect();
         }
-        let steps = basis
-            .get(day)
-            .map(|b| (calib::steps_from_basis(b, cadence) / 10.0).round() * 10.0);
+        let steps = basis.get(day).map(|b| {
+            let s = calib::steps_from_basis(b, cadence) + per_gait * gait_per_day.get(day).copied().unwrap_or(0.0);
+            (s / 10.0).round() * 10.0
+        });
         let active = met_kcal.get(day).map(|k| k * weight_kg * kcal_factor);
         d.steps = steps;
         d.active_kcal = active;
@@ -957,6 +1120,188 @@ fn local_bed_h(unix: f64, tz: f64) -> f64 {
 
 // ── assembly ─────────────────────────────────────────────────────────────────
 
+/// One date's day view, for browsing back to any date: the ring's data scored as
+/// of that day if there is any, else the day from your imported Oura history (its
+/// own scores, contributors and hypnogram).
+pub fn day_detail(db: &Path, journal_path: &str, ymd: &str, tz: f64, real_now: f64) -> Value {
+    let Some(day) = day_of_ymd(ymd) else { return json!({ "ymd": ymd, "empty": true }) };
+    let today = local_day(real_now, tz);
+    if day > today {
+        return json!({ "ymd": ymd, "empty": true });
+    }
+    if db.exists() {
+        let end = ((day + 1) * 86_400) as f64 - tz * 3600.0 - 1.0;
+        let v = build_view(db, journal_path, &ViewOptions { tz_hours: tz, now_unix: end.min(real_now), max_days: 1 });
+        if let Some(d) = v["days"].get(0).filter(|d| d["ymd"] == ymd && (!d["sleep"].is_null() || !d["activity"].is_null())) {
+            let mut d = d.clone();
+            d["is_today"] = json!(day == today);
+            if let Some(a) = d.get_mut("activity").filter(|a| a.is_object()) {
+                a["partial"] = json!(day == today);
+            }
+            d["source"] = json!("ring");
+            return d;
+        }
+    }
+    let history = history::load_history(journal_path);
+    let Some(d) = history.iter().find(|d| d.day == day) else { return json!({ "ymd": ymd, "empty": true }) };
+    let prev = history.iter().find(|p| p.day == day - 1);
+    imported_day_json(d, prev, history::load_night(journal_path, day), journal_path, tz, ymd)
+}
+
+fn imported_day_json(d: &Day, prev: Option<&Day>, night: Option<(crate::staging::NightSignals, Vec<u8>)>, journal_path: &str, tz: f64, ymd: &str) -> Value {
+    let o = |k: &str| d.oura.get(k).copied();
+    let contributors = |score: &str, val: &dyn Fn(&str) -> (Option<f64>, &'static str)| -> Value {
+        Value::Array(
+            calib::specs_for(score)
+                .map(|s| {
+                    let (v, unit) = val(s.key);
+                    let mut c = Contributor::new(s.key, s.label, s.weight, unit).set(o(&format!("{score}.{}", s.key)), v);
+                    c.calibrated = false;
+                    c.to_json()
+                })
+                .collect(),
+        )
+    };
+    // naive local seconds → unix
+    let to_unix = |t: f64| t - tz * 3600.0;
+    let sleep = (d.total_sleep_min.is_some() || o("sleep").is_some()).then(|| {
+        let (sig, labels) = night.clone().unzip();
+        let labels = labels.unwrap_or_default();
+        let st = (!labels.is_empty()).then(|| stage_stats(&labels));
+        let hr: Vec<Value> = sig.as_ref().map(|s| s.hr.iter().map(|p| json!([to_unix(p.0), p.1])).collect()).unwrap_or_default();
+        let hrv: Vec<Value> = sig.as_ref().map(|s| s.rmssd.iter().map(|p| json!([to_unix(p.0), p.1])).collect()).unwrap_or_default();
+        let avg_hr = sig.as_ref().and_then(|s| mean(&s.hr.iter().map(|p| p.1).collect::<Vec<_>>()));
+        json!({
+            "score": o("sleep"),
+            "label": o("sleep").map(|s| label_score(s, "sleep")),
+            "calibrated": false,
+            "contributors": contributors("sleep", &|k| match k {
+                "total_sleep" => (d.total_sleep_min, "min"),
+                "efficiency" => (d.efficiency, "pct"),
+                "restfulness" => (st.as_ref().map(|s| s.waso), "min"),
+                "rem_sleep" => (d.rem_min, "min"),
+                "deep_sleep" => (d.deep_min, "min"),
+                "latency" => (d.latency_min, "min"),
+                _ => (d.bed_start_h.zip(d.in_bed_min).map(|(b, m)| (b + m / 120.0) % 24.0), "hour"),
+            }),
+            "start_unix": sig.as_ref().map(|s| to_unix(s.start)),
+            "end_unix": sig.as_ref().map(|s| to_unix(s.end)),
+            "in_bed_min": d.in_bed_min.map(f64::round),
+            "total_min": d.total_sleep_min.map(f64::round),
+            "total_with_naps_min": d.total_sleep_min.map(f64::round),
+            "efficiency": d.efficiency.map(f64::round),
+            "latency_min": d.latency_min.map(f64::round),
+            "waso_min": st.as_ref().map(|s| s.waso.round()),
+            "awakenings": st.as_ref().map(|s| s.awakenings),
+            "deep_min": d.deep_min.map(f64::round),
+            "light_min": d.light_min.map(f64::round),
+            "rem_min": d.rem_min.map(f64::round),
+            "awake_min": d.awake_min.map(f64::round),
+            "lowest_hr": d.lowest_hr,
+            "avg_hr": avg_hr.map(f64::round),
+            "hrv": d.avg_hrv,
+            "breath": d.breath.map(round1),
+            "spo2": null,
+            "skin_temp": null,
+            "temp_dev": d.temp_dev,
+            "recovery_h": d.recovery_h[1].map(round1),
+            "staged": !labels.is_empty(),
+            "staging_source": "oura",
+            "stages_5min": stages_5min(&labels),
+            "stages_30s": labels,
+            "hr": hr,
+            "hrv_series": hrv,
+            "motion": [],
+            "spo2_series": [],
+            "autonomic": null,
+            "metrics": {},
+            "naps": [],
+        })
+    });
+    let readiness = o("readiness").map(|r| {
+        json!({
+            "score": r,
+            "label": label_score(r, "readiness"),
+            "provisional": false,
+            "calibrated": false,
+            "rest_mode": false,
+            "contributors": contributors("readiness", &|k| match k {
+                "resting_heart_rate" => (d.lowest_hr, "bpm"),
+                "previous_night" => (o("sleep"), "score"),
+                "hrv_balance" => (d.avg_hrv, "ms"),
+                "body_temperature" => (d.temp_dev, "c_delta"),
+                "previous_day_activity" => (prev.and_then(|p| p.active_kcal), "kcal"),
+                "recovery_index" => (d.recovery_h[1], "h"),
+                _ => (None, ""),
+            }),
+        })
+    });
+    let step_goal: f64 = journal::get_setting(journal_path, "step_goal").and_then(|s| s.parse().ok()).unwrap_or(8000.0);
+    let activity = (d.active_kcal.is_some() || o("activity").is_some()).then(|| {
+        json!({
+            "score": o("activity"),
+            "label": o("activity").map(|s| label_score(s, "activity")),
+            "calibrated": false,
+            "rest_mode": false,
+            "contributors": contributors("activity", &|k| match k {
+                "stay_active" => (d.inactive_min, "min"),
+                "move_every_hour" => (d.long_inactive, "count"),
+                _ => (None, ""),
+            }),
+            "goal_kcal": d.target_kcal,
+            "goal_pct": d.active_kcal.zip(d.target_kcal).map(|(a, g)| (a / g * 100.0).round()),
+            "step_goal": step_goal,
+            "steps": d.steps,
+            "steps_calibrated": false,
+            "active_kcal": d.active_kcal.map(f64::round),
+            "total_kcal": d.total_kcal.map(f64::round),
+            "distance_m": d.steps.map(|s| (s * 0.762).round()),
+            "inactive_min": d.inactive_min,
+            "low_min": null,
+            "medium_min": d.medium_min,
+            "high_min": d.high_min,
+            "long_inactive": d.long_inactive,
+            "worn_min": null,
+            "met_15min": [],
+            "partial": false,
+        })
+    });
+    let stress = d.stressed_min.map(|s| {
+        json!({
+            "stressed_min": s, "restored_min": d.restored_min,
+            "engaged_min": null, "relaxed_min": null,
+            "summary": match o("stress_summary") { Some(x) if x >= 3.0 => "Stressful", Some(x) if x <= 1.0 => "Restored", _ => "Normal" },
+            "summary_final": true,
+            "timeline": vec![Value::Null; 96],
+        })
+    });
+    let day_start = (d.day * 86_400) as f64 - tz * 3600.0;
+    let day_end = day_start + 86_400.0;
+    let workouts: Vec<Value> = journal::workouts(journal_path)
+        .unwrap_or_default()
+        .iter()
+        .filter(|w| (w.start_unix as f64) >= day_start && (w.start_unix as f64) < day_end)
+        .map(|w| w.to_json())
+        .collect();
+    let tags: Vec<Value> = journal::tags(journal_path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t["unix"].as_f64().is_some_and(|u| u >= day_start && u < day_end))
+        .collect();
+    json!({
+        "ymd": ymd,
+        "is_today": false,
+        "source": "oura",
+        "readiness": readiness,
+        "sleep": sleep,
+        "activity": activity,
+        "stress": stress,
+        "heart_hours": [],
+        "workouts": workouts,
+        "tags": tags,
+    })
+}
+
 pub struct ViewOptions {
     pub tz_hours: f64,
     pub now_unix: f64,
@@ -981,6 +1326,9 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     let met = load_met_minutes(&conn, &clock, tz, now, since);
     let beats = load_day_beats(&conn, &clock, now, now - 45.0 * 86_400.0);
     let temps = load_temps(&conn, &clock, now, now - 45.0 * 86_400.0);
+    let hrv5 = load_hrv5(&conn, &clock, now, since);
+    let motion30 = load_motion30(&conn, &clock, now, since);
+    let gait = load_gait_times(&conn, &clock, now, since);
     // battery readings the app stores on each connection (the ring's own debug_data
     // battery log feeds the summary's history; merge both)
     let app_battery: Vec<(f64, f64)> = conn
@@ -1042,6 +1390,51 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
 
     // nights → main night per wake date, naps
     let mut nights = parse_nights(&summary);
+    // Personal staging model (trained on your Oura hypnograms): restage each night
+    // from the ring's own 5-minute HR/HRV and 30-second motion.
+    let staging_pref = journal::get_setting(journal_path, "staging_source").unwrap_or_else(|| "auto".into());
+    let staging_model = history::load_staging(journal_path).filter(|m| match staging_pref.as_str() {
+        "ring" => false,
+        "personal" => true,
+        _ => m.good(),
+    });
+    if let Some(model) = &staging_model {
+        let per_night: Vec<(usize, Vec<f64>)> = nights
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.in_bed_min >= 60.0)
+            .map(|(i, n)| (i, night_motion(&motion30, n.start_unix, (n.in_bed_min * 2.0) as usize)))
+            .collect();
+        let all_motion: Vec<f64> = per_night.iter().flat_map(|(_, m)| m.iter().copied()).collect();
+        for (i, motion) in per_night {
+            let n = &nights[i];
+            let lo = hrv5.partition_point(|p| p.0 < n.start_unix - 300.0);
+            let hi = hrv5.partition_point(|p| p.0 <= n.end_unix + 300.0);
+            let sig = crate::staging::NightSignals {
+                start: n.start_unix,
+                end: n.end_unix,
+                clock_start_h: local_hour(n.start_unix, tz),
+                hr: hrv5[lo..hi].iter().map(|p| (p.0, p.1)).collect(),
+                rmssd: hrv5[lo..hi].iter().map(|p| (p.0, p.2)).collect(),
+                movement: crate::staging::motion_classes(&motion, &all_motion, &model.movement_share),
+            };
+            if let Some(codes) = model.stage(&sig) {
+                let st = stage_stats(&codes);
+                let n = &mut nights[i];
+                n.deep_min = Some(st.deep);
+                n.light_min = Some(st.light);
+                n.rem_min = Some(st.rem);
+                n.awake_min = Some(st.awake);
+                n.total_min = Some(st.deep + st.light + st.rem);
+                n.efficiency = Some((st.deep + st.light + st.rem) / n.in_bed_min * 100.0);
+                n.latency_min = Some(st.latency);
+                n.waso_min = Some(st.waso);
+                n.awakenings = Some(st.awakenings);
+                n.staged = true;
+                n.model_stages = Some(codes);
+            }
+        }
+    }
     let mut by_wake: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, n) in nights.iter().enumerate() {
         by_wake.entry(n.wake_ymd.clone()).or_default().push(i);
@@ -1081,6 +1474,39 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     // activity + stress, by local calendar day
     let sleep_windows: Vec<(f64, f64)> =
         nights.iter().map(|n| (n.start_unix, n.end_unix)).collect();
+    // steps: your phone's step counter (Health Connect) as the answer key, when it
+    // beats the Oura-export / default cadence on held-out days
+    let mut gait_per_day: HashMap<i64, f64> = HashMap::new();
+    let mut gait_per_hour: HashMap<i64, f64> = HashMap::new();
+    for t in &gait {
+        let local = t + tz * 3600.0;
+        *gait_per_day.entry((local / 86_400.0).floor() as i64).or_insert(0.0) += 1.0;
+        *gait_per_hour.entry((local / 3600.0).floor() as i64).or_insert(0.0) += 1.0;
+    }
+    let base_cadence = cal.cadence();
+    let phone_model = {
+        let phone = journal::phone_steps(journal_path, since as i64);
+        let hours: Vec<calib::PhoneHour> = phone
+            .iter()
+            .filter_map(|&(h, steps)| {
+                let lh = ((h as f64 + tz * 3600.0) / 3600.0).floor() as i64;
+                let mins: Vec<f64> = met.range(lh * 60..(lh + 1) * 60).map(|(_, m)| *m).collect();
+                if mins.len() < 50 {
+                    return None; // ring not worn most of that hour
+                }
+                let mut basis = vec![0.0; calib::MET_KNOTS.len()];
+                for m in &mins {
+                    calib::met_basis_add(&mut basis, *m);
+                }
+                Some(calib::PhoneHour { basis, gait: gait_per_hour.get(&lh).copied().unwrap_or(0.0), steps, day: lh.div_euclid(24) })
+            })
+            .collect();
+        calib::fit_phone_steps(&hours, &base_cadence)
+    };
+    let (cadence, per_gait) = match &phone_model {
+        Some(m) if m.used => (m.cadence.clone(), m.per_gait_packet),
+        _ => (base_cadence, 0.0),
+    };
     let act = activity_days(
         &met,
         &sleep_windows,
@@ -1088,8 +1514,10 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         &summary,
         weight,
         height,
-        &cal.cadence(),
+        &cadence,
         cal.kcal_factor(),
+        &gait_per_day,
+        per_gait,
     );
     let stress_out = stress_days(
         &beats,
@@ -1105,12 +1533,12 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     // Oura history (which matures every baseline from the first night)
     let staged_deep: Vec<f64> = mains
         .iter()
-        .filter(|&&i| nights[i].staged)
+        .filter(|&&i| nights[i].staged && nights[i].model_stages.is_none())
         .filter_map(|&i| nights[i].deep_min)
         .collect();
     let staged_rem: Vec<f64> = mains
         .iter()
-        .filter(|&&i| nights[i].staged)
+        .filter(|&&i| nights[i].staged && nights[i].model_stages.is_none())
         .filter_map(|&i| nights[i].rem_min)
         .collect();
     let aligned = |x: Option<f64>, ours: &[f64], deep: bool| -> Option<f64> {
@@ -1137,7 +1565,16 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         d.temp_dev = n.temp_dev;
         d.breath = n.breath;
         d.recovery_h = n.recovery_h;
-        if n.staged {
+        if n.model_stages.is_some() {
+            // already on Oura's scale: the model was trained on Oura's stages
+            d.rem_min = n.rem_min;
+            d.deep_min = n.deep_min;
+            d.light_min = n.light_min;
+            d.latency_min = n.latency_min;
+            d.awake_min = n.awake_min;
+            d.waso_min = n.waso_min;
+            d.awakenings = n.awakenings;
+        } else if n.staged {
             d.rem_min = aligned(n.rem_min, &staged_rem, false);
             d.deep_min = aligned(n.deep_min, &staged_deep, true);
             d.light_min = n.light_min;
@@ -1433,9 +1870,9 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
                 "temp_dev": n.temp_dev,
                 "recovery_h": n.recovery_h[rec_k].map(round1),
                 "staged": n.staged,
-                "staging_source": src["staging_source"],
-                "stages_5min": src["stages_5min"],
-                "stages_30s": if detailed { src["stages_full"].clone() } else { json!([]) },
+                "staging_source": if n.model_stages.is_some() { json!("personal") } else { src["staging_source"].clone() },
+                "stages_5min": match &n.model_stages { Some(c) => json!(stages_5min(c)), None => src["stages_5min"].clone() },
+                "stages_30s": if !detailed { json!([]) } else if let Some(c) = &n.model_stages { json!(c) } else { src["stages_full"].clone() },
                 "hr": series("hr"),
                 "hrv_series": series("hrv"),
                 "motion": series("motion"),
@@ -1473,7 +1910,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
                 "goal_pct": a.active_kcal.map(|k| (k / goal * 100.0).round()),
                 "step_goal": step_goal,
                 "steps": a.steps.map(f64::round),
-                "steps_calibrated": cal.steps.as_ref().is_some_and(|s| s.used),
+                "steps_calibrated": cal.steps.as_ref().is_some_and(|s| s.used) || phone_model.as_ref().is_some_and(|m| m.used),
                 "active_kcal": a.active_kcal.map(f64::round),
                 "total_kcal": a.total_kcal.map(f64::round),
                 "distance_m": a.distance_m.map(f64::round),
@@ -1747,6 +2184,19 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         })
     };
 
+    // every date with data, for the calendar: [ymd, readiness, sleep, "r" ring | "o" Oura]
+    let calendar: Vec<Value> = days_vec
+        .iter()
+        .map(|d| {
+            let (r, sl) = if d.imported {
+                (d.oura.get("readiness").copied(), d.oura.get("sleep").copied())
+            } else {
+                (readiness.get(&d.day).and_then(|r| r.0), sleep_scores.get(&d.day).and_then(|s| s.0))
+            };
+            json!([ymd_of_day(d.day), r, sl, if d.imported { "o" } else { "r" }])
+        })
+        .collect();
+
     // bedtime guidance: when you sleep best
     let bedtime = {
         let recent: Vec<&NightRec> = mains_sorted.iter().rev().take(30).map(|&i| &nights[i]).filter(|n| n.score.is_some()).collect();
@@ -1820,6 +2270,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         "goals": { "activity_kcal": base_goal, "steps": step_goal, "activity_kcal_auto": user_goal.is_none() && cal.goal.is_some() },
         "days": days_json,
         "trends": trends,
+        "calendar": calendar,
         "history": {
             "imported_days": imported_days.len(),
             "through_ymd": imported_days.last().map(|d| ymd_of_day(*d)),
@@ -1833,6 +2284,14 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
             "steps": cal.steps.as_ref().is_some_and(|s| s.used),
             "stress": stress_out.calibrated,
             "staging": cal.staging.is_some() && staged_deep.len() >= 21,
+            "personal_staging": staging_model.is_some(),
+            "phone_steps": phone_model.as_ref().map(|m| json!({
+                "used": m.used, "hours": m.hours, "days": m.days,
+                "mape": (m.mape * 10.0).round() / 10.0, "base_mape": (m.base_mape * 10.0).round() / 10.0,
+                "per_gait_packet": (m.per_gait_packet * 10.0).round() / 10.0,
+            })),
+            "gait_packets": gait.len(),
+            "staging_preference": staging_pref,
         },
         "sleep_debt": summary["sleep_debt"],
         "symptoms": summary["symptoms"],

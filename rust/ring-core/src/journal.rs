@@ -48,6 +48,14 @@ CREATE TABLE IF NOT EXISTS oura_history (
     day INTEGER PRIMARY KEY,
     json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS phone_steps (
+    hour INTEGER PRIMARY KEY,
+    steps REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oura_nights (
+    day INTEGER PRIMARY KEY,
+    json TEXT NOT NULL
+);
 ";
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
@@ -270,4 +278,28 @@ pub fn set_setting(path: &str, key: &str, value: &str) -> rusqlite::Result<()> {
         params![key, value],
     )?;
     Ok(())
+}
+
+/// Replace hourly phone step counts (`hour` = unix seconds at the hour's start).
+pub fn set_phone_steps(path: &str, hours: &[(i64, f64)]) -> rusqlite::Result<()> {
+    let mut c = open(path)?;
+    let tx = c.transaction()?;
+    if let (Some(lo), Some(hi)) = (hours.iter().map(|h| h.0).min(), hours.iter().map(|h| h.0).max()) {
+        tx.execute("DELETE FROM phone_steps WHERE hour BETWEEN ?1 AND ?2", params![lo, hi])?;
+    }
+    {
+        let mut st = tx.prepare("INSERT OR REPLACE INTO phone_steps (hour, steps) VALUES (?1, ?2)")?;
+        for (h, s) in hours {
+            st.execute(params![h, s])?;
+        }
+    }
+    tx.commit()
+}
+
+pub fn phone_steps(path: &str, since_unix: i64) -> Vec<(i64, f64)> {
+    let Ok(c) = open(path) else { return vec![] };
+    let Ok(mut st) = c.prepare("SELECT hour, steps FROM phone_steps WHERE hour >= ?1 ORDER BY hour") else { return vec![] };
+    st.query_map([since_unix], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
 }
