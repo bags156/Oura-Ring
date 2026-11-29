@@ -95,26 +95,29 @@ fun Hypnogram(stages: List<Int>, modifier: Modifier = Modifier, height: Dp = 120
             for (r in 0..3) {
                 drawLine(Palette.Line, Offset(0f, rowH * r + rowH / 2), Offset(this.size.width, rowH * r + rowH / 2), strokeWidth = 1f)
             }
+            // one block per run of the same stage (no seams between 5-minute cells)
             var prevRow = -1
-            stages.forEachIndexed { i, c ->
+            var i = 0
+            while (i < stages.size) {
+                val c = stages[i]
+                var j = i
+                while (j + 1 < stages.size && stages[j + 1] == c) j++
                 val r = rowOf(c)
-                if (r < 0) {
+                if (r >= 0) {
+                    drawRoundRect(
+                        color = stageColor(c),
+                        topLeft = Offset(i * w, rowH * r + rowH * 0.18f),
+                        size = Size((j - i + 1) * w, rowH * 0.64f),
+                        cornerRadius = CornerRadius(4f, 4f),
+                    )
+                    if (prevRow >= 0 && prevRow != r) {
+                        drawLine(stageColor(c).copy(alpha = 0.5f), Offset(i * w, rowH * prevRow + rowH / 2), Offset(i * w, rowH * r + rowH / 2), strokeWidth = 1.5f)
+                    }
+                    prevRow = r
+                } else {
                     prevRow = -1
-                    return@forEachIndexed
                 }
-                val top = rowH * r + rowH * 0.18f
-                drawRoundRect(
-                    color = stageColor(c),
-                    topLeft = Offset(i * w, top),
-                    size = Size(w + 0.6f, rowH * 0.64f),
-                    cornerRadius = CornerRadius(3f, 3f),
-                )
-                if (prevRow >= 0 && prevRow != r) {
-                    val y1 = rowH * prevRow + rowH / 2
-                    val y2 = rowH * r + rowH / 2
-                    drawLine(stageColor(c).copy(alpha = 0.5f), Offset(i * w, y1), Offset(i * w, y2), strokeWidth = 1.5f)
-                }
-                prevRow = r
+                i = j + 1
             }
         }
     }
