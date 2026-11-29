@@ -38,7 +38,7 @@ fun ReadinessScreen(nav: Nav, view: AppView?) {
     val r = day?.readiness
     val scope = rememberCoroutineScope()
     DetailScaffold("Readiness", onBack = { nav.pop() }) {
-        item { DayHeader(nav, view, showSync = false) }
+        item { DayPager(nav, view) }
         item {
             ScoreHeadline(r?.score, if (r?.restMode == true) "Rest mode" else r?.label, Palette.Readiness, "READINESS")
             if (r == null) Note("Readiness needs a night of sleep data for this day.")

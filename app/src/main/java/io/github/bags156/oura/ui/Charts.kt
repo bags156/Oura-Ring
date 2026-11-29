@@ -234,37 +234,72 @@ fun stressColor(s: String?): Color = when (s) {
     else -> Palette.Line.copy(alpha = 0.4f)
 }
 
-/** 96 quarter-hours of daytime stress state. */
+/** Daytime stress by hour: each block is the hour's most common state. */
 @Composable
 fun StressStrip(timeline: List<String?>, modifier: Modifier = Modifier) {
+    val hours: List<String?> = (0 until 24).map { h ->
+        timeline.drop(h * 4).take(4).filterNotNull().groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+    }
     Column(modifier) {
-        Canvas(Modifier.fillMaxWidth().height(28.dp)) {
-            if (timeline.isEmpty()) return@Canvas
-            val w = this.size.width / 96f
-            timeline.forEachIndexed { i, s ->
-                drawRect(stressColor(s), Offset(i * w, 0f), Size(w * 0.85f, this.size.height))
+        Canvas(Modifier.fillMaxWidth().height(30.dp)) {
+            val w = this.size.width / 24f
+            hours.forEachIndexed { i, s ->
+                drawRoundRect(
+                    stressColor(s),
+                    Offset(i * w + 1.5f, if (s == null) this.size.height * 0.42f else 0f),
+                    Size(w - 3f, if (s == null) this.size.height * 0.16f else this.size.height),
+                    CornerRadius(5f, 5f),
+                )
             }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             for (l in listOf("12a", "6a", "12p", "6p", "12a")) Text(l, style = MaterialTheme.typography.labelSmall, color = Palette.TextFaint)
         }
     }
 }
 
+@Composable
+fun StressLegend() {
+    Legend("Stressed" to Palette.Stressed, "Engaged" to Palette.Engaged, "Relaxed" to Palette.Relaxed, "Restored" to Palette.Restored)
+}
+
 /** A daily-trend chart: values by date with the period average dashed. */
 @Composable
-fun TrendChart(values: List<Pair<String, Double>>, color: Color, modifier: Modifier = Modifier, height: Dp = 160.dp) {
+fun TrendChart(
+    values: List<Pair<String, Double>>,
+    color: Color,
+    modifier: Modifier = Modifier,
+    height: Dp = 160.dp,
+    format: (Double) -> String = { kotlin.math.round(it).toInt().toString() },
+) {
     if (values.size < 2) {
         Text("Not enough data yet", color = Palette.TextFaint, modifier = modifier.padding(vertical = 24.dp), textAlign = TextAlign.Center)
         return
     }
     val pts = values.mapIndexed { i, (_, v) -> i.toDouble() to v }
+    val lo = values.minOf { it.second }
+    val hi = values.maxOf { it.second }
     Column(modifier) {
+        Row(Modifier.fillMaxWidth()) {
+            Text("high ${format(hi)}", style = MaterialTheme.typography.labelSmall, color = Palette.TextFaint, modifier = Modifier.weight(1f))
+            Text("avg ${format(values.map { it.second }.average())}", style = MaterialTheme.typography.labelSmall, color = Palette.TextFaint)
+        }
         LineChart(pts, color, height = height, baseline = values.map { it.second }.average(), dots = values.size <= 31)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(Fmt.shortDate(values.first().first), style = MaterialTheme.typography.labelSmall, color = Palette.TextFaint)
+            Text("low ${format(lo)}", style = MaterialTheme.typography.labelSmall, color = Palette.TextFaint)
             Text(Fmt.shortDate(values.last().first), style = MaterialTheme.typography.labelSmall, color = Palette.TextFaint)
         }
+    }
+}
+
+/** The app mark: a ring band with its sensor dot. */
+@Composable
+fun RingMark(size: Dp = 72.dp) {
+    Canvas(Modifier.size(size)) {
+        val stroke = this.size.minDimension * 0.14f
+        drawCircle(Palette.Text, radius = (this.size.minDimension - stroke) / 2, style = Stroke(width = stroke))
+        drawCircle(Palette.Activity, radius = stroke * 0.42f, center = Offset(this.size.width / 2, this.size.height - stroke / 2))
     }
 }
 

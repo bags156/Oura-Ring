@@ -58,7 +58,7 @@ fun OnboardingScreen(onDone: () -> Unit) {
     Surface(Modifier.fillMaxSize(), color = Palette.Bg) {
         Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.Center) {
             Spacer(Modifier.height(40.dp))
-            ScoreRing(null, Palette.Readiness, "", size = 72.dp)
+            RingMark(64.dp)
             Spacer(Modifier.height(24.dp))
             Text("Your ring, your data.", style = MaterialTheme.typography.headlineLarge)
             Spacer(Modifier.height(12.dp))
@@ -134,14 +134,14 @@ fun PairScreen(onDone: () -> Unit, onCancel: () -> Unit) {
                 Text("Before you start", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(vertical = 8.dp))
                 Checklist(
                     "Open the Oura app and sync one last time. Your history stays in your Oura account.",
-                    "Factory-reset the ring from the Oura app (your ring's settings → Factory reset). On a Ring 5 charging case you can also hold its button until the light changes — see Oura's support page.",
+                    "Factory-reset the ring from the Oura app (your ring's settings → Factory reset).",
                     "Don't set the ring up in the Oura app again afterwards — that installs Oura's key and locks this app out.",
                     "Put the ring on its charger right next to this phone.",
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { useKey = !useKey }) {
                     androidx.compose.material3.Checkbox(checked = useKey, onCheckedChange = { useKey = it })
-                    Text("I have a key from an earlier pairing with this app")
+                    Text("I have a key from an earlier pairing with this app", style = MaterialTheme.typography.bodyMedium)
                 }
                 if (useKey) {
                     OutlinedTextField(

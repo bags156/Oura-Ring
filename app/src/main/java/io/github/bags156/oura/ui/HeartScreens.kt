@@ -48,7 +48,7 @@ import kotlinx.coroutines.launch
 fun HeartScreen(nav: Nav, view: AppView?) {
     val day = nav.day(view)
     DetailScaffold("Heart rate", onBack = { nav.pop() }) {
-        item { DayHeader(nav, view, showSync = false) }
+        item { DayPager(nav, view) }
         item {
             val hours = day?.heartHours.orEmpty()
             Card {

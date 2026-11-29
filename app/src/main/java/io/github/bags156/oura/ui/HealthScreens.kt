@@ -170,7 +170,7 @@ fun TrendsScreen(nav: Nav, view: AppView?, initial: String) {
                     val avg = values.map { it.second }.average()
                     Note("Average ${fmtMetric(avg, metric.unit)} · latest ${fmtMetric(values.last().second, metric.unit)}")
                 }
-                TrendChart(values, metric.color, height = 200.dp)
+                TrendChart(values, metric.color, height = 200.dp, format = { fmtMetric(it, metric.unit) })
             }
         }
         item {
@@ -219,7 +219,7 @@ fun StressScreen(nav: Nav, view: AppView?) {
     val day = nav.day(view)
     val st = day?.stress
     DetailScaffold("Stress", onBack = { nav.pop() }) {
-        item { DayHeader(nav, view, showSync = false) }
+        item { DayPager(nav, view) }
         if (st == null) {
             item {
                 Note(
@@ -234,7 +234,7 @@ fun StressScreen(nav: Nav, view: AppView?) {
             Card {
                 StressStrip(st.timeline)
                 Spacer(Modifier.height(10.dp))
-                Legend("Stressed" to Palette.Stressed, "Engaged" to Palette.Engaged, "Relaxed" to Palette.Relaxed, "Restored" to Palette.Restored)
+                StressLegend()
             }
         }
         item {

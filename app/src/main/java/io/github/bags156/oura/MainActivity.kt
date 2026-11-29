@@ -50,7 +50,10 @@ class MainActivity : ComponentActivity() {
             lifecycleScope.launch { Repository.enterDemo() }
         }
         i.getStringExtra("tab")?.let { t -> Tab.entries.firstOrNull { it.name.equals(t, ignoreCase = true) }?.let { nav.tab = it } }
-        nav.dayIndex = i.getIntExtra("day", 0)
+        if (i.hasExtra("day")) {
+            nav.dayIndex = i.getIntExtra("day", 0)
+            nav.dayChosen = true
+        }
         when (i.getStringExtra("screen")) {
             "readiness" -> nav.push(Screen.Readiness)
             "heart" -> nav.push(Screen.Heart)

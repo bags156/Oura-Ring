@@ -13,6 +13,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -62,6 +63,22 @@ class Nav {
     var tab by mutableStateOf(Tab.Today)
     val stack = mutableStateListOf<Screen>()
     var dayIndex by mutableIntStateOf(0)
+    /** Set once the user (or a debug extra) chose a day, so auto-pick leaves it alone. */
+    var dayChosen = false
+    private var autoPicked = false
+
+    /**
+     * Like the official app, "today" starts when you wake: before tonight's sleep is
+     * analysed, open on the most recent day that has scores.
+     */
+    fun autoPick(view: AppView?) {
+        if (autoPicked || dayChosen || view == null || view.days.isEmpty()) return
+        autoPicked = true
+        val first = view.days[0]
+        if (first.readiness?.score == null && first.sleep == null && view.days.size > 1 && view.days[1].sleep != null) {
+            dayIndex = 1
+        }
+    }
 
     fun push(s: Screen) {
         stack.add(s)
@@ -74,10 +91,12 @@ class Nav {
     fun day(view: AppView?): DayView? = view?.days?.getOrNull(dayIndex.coerceIn(0, ((view.days.size) - 1).coerceAtLeast(0)))
 
     fun older(view: AppView?) {
+        dayChosen = true
         if (view != null && dayIndex < view.days.size - 1) dayIndex++
     }
 
     fun newer() {
+        dayChosen = true
         if (dayIndex > 0) dayIndex--
     }
 }
@@ -92,6 +111,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
         return
     }
 
+    LaunchedEffect(view) { nav.autoPick(view) }
     BackHandler(enabled = nav.stack.isNotEmpty()) { nav.pop() }
     BackHandler(enabled = nav.stack.isEmpty() && nav.tab != Tab.Today) { nav.tab = Tab.Today }
 

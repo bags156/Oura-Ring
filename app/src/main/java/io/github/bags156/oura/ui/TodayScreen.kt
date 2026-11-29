@@ -75,6 +75,21 @@ fun DayHeader(nav: Nav, view: AppView?, showSync: Boolean = true) {
     SyncStatusLine()
 }
 
+/** The small "‹ Fri, Nov 27 ›" switcher used inside detail screens. */
+@Composable
+fun DayPager(nav: Nav, view: AppView?) {
+    val day = nav.day(view)
+    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+        IconButton(onClick = { nav.older(view) }, enabled = view != null && nav.dayIndex < (view.days.size - 1)) {
+            Icon(AppIcons.Back, "Previous day", tint = Palette.TextDim)
+        }
+        Text(day?.let { Fmt.dayTitle(it.ymd) } ?: "—", style = MaterialTheme.typography.titleMedium, color = Palette.TextDim)
+        IconButton(onClick = { nav.newer() }, enabled = nav.dayIndex > 0) {
+            Icon(AppIcons.Forward, "Next day", tint = Palette.TextDim)
+        }
+    }
+}
+
 @Composable
 fun SyncStatusLine() {
     val activity by RingManager.activity.collectAsState()
@@ -162,20 +177,29 @@ fun TodayScreen(nav: Nav, view: AppView?) {
             }
         }
 
-        // detected activities waiting for a decision
-        if (nav.dayIndex == 0 && view.detected.isNotEmpty()) {
-            item { SectionTitle("Activity detected") }
-            for (a in view.detected.takeLast(3).reversed()) {
-                item {
-                    Card(Modifier.padding(bottom = 8.dp)) {
-                        Text(
-                            "${a.optString("intensity").replaceFirstChar { it.uppercase() }} activity · ${Fmt.dur(a.num("duration_min"))}",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        Note("${Fmt.clock(a.num("start_unix"))} – ${Fmt.clock(a.num("end_unix"))} · about ${Fmt.int(a.num("kcal"))} cal")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { confirm = a }) { Text("Add workout") }
-                            TextButton(onClick = { scope.launch { Actions.dismissDetected(a.optString("key")) } }) { Text("Dismiss") }
+        // detected activities waiting for a decision (today and yesterday)
+        val since = java.time.LocalDate.now().minusDays(1).atStartOfDay(java.time.ZoneId.systemDefault()).toEpochSecond().toDouble()
+        val pending = if (nav.dayIndex <= 1) view.detected.filter { (it.num("start_unix") ?: 0.0) >= since }.takeLast(3).reversed() else emptyList()
+        if (pending.isNotEmpty()) {
+            item {
+                SectionTitle("Activity detected")
+                Card {
+                    pending.forEachIndexed { i, a ->
+                        if (i > 0) androidx.compose.material3.HorizontalDivider(color = Palette.Line, modifier = Modifier.padding(vertical = 6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "${a.optString("intensity").replaceFirstChar { it.uppercase() }} · ${Fmt.dur(a.num("duration_min"))}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                Text(
+                                    "${Fmt.clock(a.num("start_unix"))} · about ${Fmt.int(a.num("kcal"))} cal",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Palette.TextDim,
+                                )
+                            }
+                            TextButton(onClick = { confirm = a }) { Text("Add", color = Palette.Activity) }
+                            TextButton(onClick = { scope.launch { Actions.dismissDetected(a.optString("key")) } }) { Text("Dismiss", color = Palette.TextDim) }
                         }
                     }
                 }
@@ -215,6 +239,8 @@ fun TodayScreen(nav: Nav, view: AppView?) {
                         Text("${Fmt.dur(st.stressed)} stressed · ${Fmt.dur(st.restored)} restored", style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
                     }
                     StressStrip(st.timeline, Modifier.padding(top = 10.dp))
+                    Spacer(Modifier.height(8.dp))
+                    StressLegend()
                 }
             }
         }

@@ -312,9 +312,9 @@ fun ProfileScreen(nav: Nav) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for ((k, l) in listOf("M" to "Male", "F" to "Female", "O" to "Other")) FilterChip(selected = sex == k, onClick = { sex = k }, label = { Text(l) })
             }
-            OutlinedTextField(age, { age = it.filter(Char::isDigit) }, label = { Text("Age") }, singleLine = true, modifier = Modifier.padding(top = 10.dp))
-            OutlinedTextField(height, { height = it.filter(Char::isDigit) }, label = { Text(if (imperial) "Height (inches)" else "Height (cm)") }, singleLine = true)
-            OutlinedTextField(weight, { weight = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text(if (imperial) "Weight (lb)" else "Weight (kg)") }, singleLine = true)
+            OutlinedTextField(age, { age = it.filter(Char::isDigit) }, label = { Text("Age") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
+            OutlinedTextField(height, { height = it.filter(Char::isDigit) }, label = { Text(if (imperial) "Height (inches)" else "Height (cm)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(weight, { weight = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text(if (imperial) "Weight (lb)" else "Weight (kg)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Button(onClick = {
                 val h = height.toDoubleOrNull() ?: 0.0
                 val w = weight.toDoubleOrNull() ?: 0.0
@@ -343,9 +343,9 @@ fun GoalsScreen(nav: Nav, view: AppView?) {
     val context = LocalContext.current
     DetailScaffold("Goals & units", onBack = { nav.pop() }) {
         item {
-            OutlinedTextField(kcal, { kcal = it.filter(Char::isDigit) }, label = { Text("Daily active-calorie target") }, singleLine = true)
+            OutlinedTextField(kcal, { kcal = it.filter(Char::isDigit) }, label = { Text("Daily active-calorie target") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Note("Your daily target moves up on high-readiness days and down when you need recovery.")
-            OutlinedTextField(steps, { steps = it.filter(Char::isDigit) }, label = { Text("Daily step goal") }, singleLine = true)
+            OutlinedTextField(steps, { steps = it.filter(Char::isDigit) }, label = { Text("Daily step goal") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Text("Units", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = imperial, onClick = { imperial = true }, label = { Text("°F · mi · lb") })
