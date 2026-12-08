@@ -403,7 +403,14 @@ object OuraCloud {
                     var lastErr: Throwable? = null
                     for (path in item.paths) {
                         try {
-                            pages = if (item.kind == Kind.Single) listOf(get(path, params)) else fetchAll(path, params)
+                            pages = when (item.kind) {
+                                Kind.Single -> listOf(get(path, params))
+                                // long histories in 90-day windows: smaller responses, and within any range limit
+                                Kind.Daily -> windows(from, today.plusDays(1)).flatMap { (a, b) ->
+                                    fetchAll(path, mapOf("start_date" to a.toString(), "end_date" to b.toString()))
+                                }
+                                else -> fetchAll(path, params)
+                            }
                             break
                         } catch (e: HttpException) {
                             lastErr = e
@@ -439,6 +446,17 @@ object OuraCloud {
             lock.unlock()
             Repository.refresh()
         }
+    }
+
+    private fun windows(from: LocalDate, until: LocalDate, days: Long = 90): List<Pair<LocalDate, LocalDate>> {
+        val out = mutableListOf<Pair<LocalDate, LocalDate>>()
+        var a = from
+        while (a < until) {
+            val b = minOf(a.plusDays(days), until)
+            out += a to b
+            a = b
+        }
+        return out
     }
 
     fun readable(e: Throwable): String = when (e) {
