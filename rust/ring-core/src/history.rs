@@ -108,7 +108,8 @@ pub fn norm(h: &str) -> String {
         .collect()
 }
 
-type Row = HashMap<String, String>;
+/// One record: normalised column name → cell text (nested objects as JSON text).
+pub type Row = HashMap<String, String>;
 
 fn rows_of(text: &str) -> Vec<Row> {
     let (header, rows) = parse_csv(text);
@@ -195,7 +196,7 @@ fn day_of(s: &str) -> Option<i64> {
 }
 
 /// ISO-8601 timestamp → (local wall-clock seconds since epoch, UTC offset seconds if given).
-fn parse_ts(s: &str) -> Option<(f64, Option<f64>)> {
+pub(crate) fn parse_ts(s: &str) -> Option<(f64, Option<f64>)> {
     let day = day_of(s)?;
     let rest = s.get(10..)?.trim_start_matches(['T', ' ']);
     let mut it = rest.splitn(3, ':');
@@ -234,6 +235,7 @@ enum Kind {
     Sleep,
     DailyStress,
     DailyResilience,
+    DailySpo2,
     Vo2Max,
     Workout,
     Trends,
@@ -257,6 +259,8 @@ fn kind_of(name: &str, header_keys: &[String]) -> Option<Kind> {
         Kind::DailyStress
     } else if stem.starts_with("dailyresilience") {
         Kind::DailyResilience
+    } else if stem.starts_with("dailyspo2") {
+        Kind::DailySpo2
     } else if stem.starts_with("vo2max") {
         Kind::Vo2Max
     } else if stem == "workout" || stem == "workouts" {
@@ -461,6 +465,9 @@ impl Builder {
             }
             Kind::DailyActivity => {
                 self.scores(&r, d, "activity", &["score", "activityscore"], ACTIVITY_C);
+                let met_start_min: Option<f64> = json_cell(&r, "met")
+                    .and_then(|m| parse_ts(m["timestamp"].as_str()?))
+                    .map(|t| (t.0.rem_euclid(86_400.0) / 60.0).floor());
                 let met: Option<Vec<f64>> = json_cell(&r, "met").and_then(|m| {
                     m["items"]
                         .as_array()
@@ -475,6 +482,12 @@ impl Builder {
                 day.long_inactive = num(&r, &["inactivityalerts"]);
                 day.medium_min = num(&r, &["mediumactivitytime"]).map(|s| s / 60.0);
                 day.high_min = num(&r, &["highactivitytime"]).map(|s| s / 60.0);
+                if let Some(v) = num(&r, &["lowactivitytime"]) {
+                    day.oura.insert("low_min".into(), v / 60.0);
+                }
+                if let Some(v) = num(&r, &["equivalentwalkingdistance"]) {
+                    day.oura.insert("distance_m".into(), v);
+                }
                 day.train_met_min = match (
                     num(&r, &["mediumactivitymetminutes"]),
                     num(&r, &["highactivitymetminutes"]),
@@ -497,6 +510,18 @@ impl Builder {
                             train += m;
                         }
                     }
+                    // 15-minute average MET by clock time (for the activity timeline)
+                    let start = met_start_min.unwrap_or(240.0);
+                    let mut sums = [(0.0f64, 0u32); 96];
+                    for (i, m) in items.iter().enumerate() {
+                        let b = (((start + i as f64) as i64).rem_euclid(1440) / 15) as usize;
+                        sums[b].0 += m;
+                        sums[b].1 += 1;
+                    }
+                    day.met_15 = sums
+                        .iter()
+                        .map(|(s, n)| (*n > 0).then(|| (s / *n as f64 * 10.0).round() / 10.0))
+                        .collect();
                     day.met_basis = Some(basis);
                     day.kcal_per_kg = Some(kcal);
                     day.medium_min = day.medium_min.or(Some(med));
@@ -548,6 +573,19 @@ impl Builder {
                     day.oura.insert("resilience_level".into(), (i + 1) as f64);
                 }
                 day.oura.extend(subs);
+            }
+            Kind::DailySpo2 => {
+                let avg = json_cell(&r, "spo2percentage")
+                    .and_then(|v| v["average"].as_f64())
+                    .or_else(|| num(&r, &["spo2percentage", "averagespo2"]));
+                let bdi = num(&r, &["breathingdisturbanceindex"]);
+                let day = self.day(d);
+                if let Some(a) = avg.filter(|a| *a > 50.0) {
+                    day.oura.insert("spo2".into(), a);
+                }
+                if let Some(b) = bdi {
+                    day.oura.insert("bdi".into(), b);
+                }
             }
             Kind::Vo2Max => {
                 if let Some(v) =
@@ -760,6 +798,23 @@ pub fn parse_export(path: &Path, tz_hours: f64) -> Result<Parsed, String> {
             "No CSV files found. Pick the ZIP Oura emailed you (or a CSV from inside it).".into(),
         );
     }
+    let groups: Vec<(String, Vec<Row>)> =
+        sources.iter().map(|(name, text)| (name.clone(), rows_of(text))).collect();
+    let parsed = parse_groups(groups, tz_hours)?;
+    Ok(parsed)
+}
+
+/// The CSVs of an export as `(file name, rows)`.
+pub fn export_groups(path: &Path) -> Result<Vec<(String, Vec<Row>)>, String> {
+    Ok(read_sources(path)?
+        .iter()
+        .map(|(name, text)| (name.rsplit('/').next().unwrap_or(name).to_string(), rows_of(text)))
+        .collect())
+}
+
+/// Normalise any `(name, rows)` groups — CSV files from an export, or Oura API v2
+/// collections (`daily_sleep`, `sleep`, …) — into days, nights and workouts.
+pub fn parse_groups(groups: Vec<(String, Vec<Row>)>, tz_hours: f64) -> Result<Parsed, String> {
     let mut b = Builder {
         days: BTreeMap::new(),
         periods: BTreeMap::new(),
@@ -769,20 +824,19 @@ pub fn parse_export(path: &Path, tz_hours: f64) -> Result<Parsed, String> {
         nights: vec![],
     };
     let mut trends = false;
-    // sleep periods before daily files so a daily file can't be shadowed
     let mut parsed: Vec<(Kind, String, Vec<Row>)> = Vec::new();
-    for (name, text) in &sources {
-        let rows = rows_of(text);
+    for (name, rows) in &groups {
         let keys: Vec<String> = rows
             .first()
             .map(|r| r.keys().cloned().collect())
             .unwrap_or_default();
-        if let Some(k) = kind_of(name, &keys) {
-            parsed.push((k, name.rsplit('/').next().unwrap_or(name).to_string(), rows));
+        let file = if name.contains('.') { name.clone() } else { format!("{name}.csv") };
+        if let Some(k) = kind_of(&file, &keys) {
+            parsed.push((k, name.rsplit('/').next().unwrap_or(name).to_string(), rows.clone()));
         }
     }
     if parsed.is_empty() {
-        let names: Vec<&str> = sources
+        let names: Vec<&str> = groups
             .iter()
             .map(|s| s.0.rsplit('/').next().unwrap_or(&s.0))
             .take(8)

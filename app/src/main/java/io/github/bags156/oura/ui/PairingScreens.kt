@@ -48,44 +48,94 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun OnboardingScreen(onDone: () -> Unit) {
-    var pairing by remember { mutableStateOf(false) }
+    var step by remember { mutableStateOf("welcome") }
     val scope = rememberCoroutineScope()
     var loadingDemo by remember { mutableStateOf(false) }
-    if (pairing) {
-        PairScreen(onDone = onDone, onCancel = { pairing = false })
+    if (step == "pair") {
+        PairScreen(
+            onDone = {
+                scope.launch { Repository.setSource("ring") }
+                onDone()
+            },
+            onCancel = { step = "welcome" },
+        )
         return
     }
     Surface(Modifier.fillMaxSize(), color = Palette.Bg) {
-        Column(Modifier.fillMaxSize().padding(28.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.Center) {
-            Spacer(Modifier.height(40.dp))
-            RingMark(64.dp)
-            Spacer(Modifier.height(24.dp))
-            Text("Your ring, your data.", style = MaterialTheme.typography.headlineLarge)
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "This app reads your Oura Ring directly over Bluetooth — sleep, readiness, activity, heart rate, HRV, " +
-                    "temperature and blood oxygen — and keeps it all on this phone. No account, no subscription, no cloud.",
-                style = MaterialTheme.typography.bodyLarge,
-                color = Palette.TextDim,
-            )
-            Spacer(Modifier.height(28.dp))
-            Button(onClick = { pairing = true }, modifier = Modifier.fillMaxWidth()) { Text("Pair my ring") }
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = {
-                    loadingDemo = true
-                    scope.launch {
-                        Repository.enterDemo()
-                        loadingDemo = false
-                        onDone()
-                    }
-                },
-                enabled = !loadingDemo,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(if (loadingDemo) "Generating demo data…" else "Explore with demo data first") }
-            Spacer(Modifier.height(16.dp))
-            Note("Pairing takes the ring over from the Oura app: you factory-reset it first, and the Oura app can't read it again until you reset it once more.")
+        Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).verticalScroll(rememberScrollState())) {
+            Spacer(Modifier.height(36.dp))
+            if (step == "cloud") {
+                CloudOnboarding(onBack = { step = "welcome" }, onDone = onDone)
+            } else {
+                WelcomeChoices(
+                    loadingDemo = loadingDemo,
+                    onCloud = { step = "cloud" },
+                    onPair = { step = "pair" },
+                    onDemo = {
+                        loadingDemo = true
+                        scope.launch {
+                            Repository.setSource("cloud")
+                            Repository.enterDemo()
+                            loadingDemo = false
+                            onDone()
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.height(32.dp))
         }
+    }
+}
+
+@Composable
+private fun CloudOnboarding(onBack: () -> Unit, onDone: () -> Unit) {
+    Column {
+        TextButton(onClick = onBack) { Text("‹ Back") }
+        Text("Connect your Oura account", style = MaterialTheme.typography.headlineMedium)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Keep wearing your ring with the Oura app as usual. This app reads the same numbers from your Oura account and shows them here.",
+            style = MaterialTheme.typography.bodyLarge,
+            color = Palette.TextDim,
+        )
+        Spacer(Modifier.height(16.dp))
+        CloudSetupCard(onSignedIn = onDone)
+    }
+}
+
+@Composable
+private fun WelcomeChoices(loadingDemo: Boolean, onCloud: () -> Unit, onPair: () -> Unit, onDemo: () -> Unit) {
+    Column {
+        RingMark(64.dp)
+        Spacer(Modifier.height(24.dp))
+        Text("Your Oura data, your way.", style = MaterialTheme.typography.headlineLarge)
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "Readiness, sleep, activity, heart rate, stress and trends — in a cleaner, faster app, with every day you've ever recorded a tap away.",
+            style = MaterialTheme.typography.bodyLarge,
+            color = Palette.TextDim,
+        )
+        Spacer(Modifier.height(28.dp))
+        Card(onClick = onCloud) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Use with the Oura app", style = MaterialTheme.typography.titleMedium)
+                    Note("Recommended. The Oura app keeps the ring; this app shows your Oura scores. Needs an Oura Membership.")
+                }
+                Pill("Recommended", Palette.Readiness)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Card(onClick = onPair) {
+            Text("Connect to the ring directly", style = MaterialTheme.typography.titleMedium)
+            Note("No account or subscription: this app reads the ring over Bluetooth and scores everything itself. The Oura app can't use the ring at the same time.")
+        }
+        Spacer(Modifier.height(10.dp))
+        TextButton(
+            onClick = onDemo,
+            enabled = !loadingDemo,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(if (loadingDemo) "Generating demo data…" else "Look around with demo data first") }
     }
 }
 

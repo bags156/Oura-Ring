@@ -40,10 +40,16 @@ class MainActivity : ComponentActivity() {
     /**
      * Debug builds only (used by scripts/screenshots.sh):
      * `--es demo 1` switches to demo data, `--es tab sleep` picks a tab,
-     * `--es screen readiness` opens a screen, `--ei day 1` picks a day.
+     * `--es screen readiness` opens a screen, `--ei day 1` picks a day,
+     * `--es source cloud` uses the Oura-account mode, `--es onboarding 1` shows the welcome.
      */
     private fun applyDebugExtras(nav: Nav) {
         val i = intent ?: return
+        i.getStringExtra("source")?.let { Repository.prefs.source = it }
+        if (i.getStringExtra("onboarding") != null) {
+            Repository.prefs.demoMode = false
+            Repository.prefs.onboarded = false
+        }
         if (i.getStringExtra("demo") != null) {
             Repository.prefs.demoMode = true
             Repository.prefs.onboarded = true
@@ -77,6 +83,7 @@ class MainActivity : ComponentActivity() {
             "calibration" -> nav.push(Screen.Calibration)
             "calendar" -> nav.push(Screen.Calendar)
             "diagnostics" -> nav.push(Screen.Diagnostics)
+            "account" -> nav.push(Screen.OuraAccount)
         }
     }
 
@@ -84,6 +91,10 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Like the official app: opening the app pulls new data when it's been a while.
         val prefs = Repository.prefs
+        if (prefs.cloud) {
+            if (System.currentTimeMillis() / 1000 - prefs.lastCloudSyncUnix > 15 * 60) Repository.syncCloudAsync(this)
+            return
+        }
         val stale = System.currentTimeMillis() / 1000 - prefs.lastSyncUnix > 15 * 60
         if (stale && !prefs.demoMode && Repository.vault.hasKey() && RingScanner.hasPermissions(this) &&
             !RingManager.activity.value.busy && !WorkoutTracker.state.value.active

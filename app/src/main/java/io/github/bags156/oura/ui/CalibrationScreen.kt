@@ -306,6 +306,8 @@ fun vo2MethodText(f: JSONObject?): String {
             val src = if (anchor.bool("manual")) "the value you entered" else "your last Oura VO₂ max"
             "Anchored to $src (${Fmt.one(anchor.num("vo2"))} on ${anchor.str("ymd")?.let { Fmt.dayTitle(it) } ?: "—"}) and carried forward with your resting heart rate."
         }
+        "oura" -> "Oura's estimate from ${anchor.str("ymd")?.let { Fmt.dayTitle(it) } ?: "—"}. Oura updates it after walks it can use for a fitness test."
+        "none" -> "Oura hasn't estimated your VO₂ max yet — it needs a few outdoor walks with the ring."
         "heart_rate_ratio" -> "Estimated from your resting heart rate and age-predicted max heart rate, averaged with a profile-based estimate. Import your Oura history or enter a tested value to anchor it."
         else -> "Estimated from your profile until the ring has a week of nights."
     }

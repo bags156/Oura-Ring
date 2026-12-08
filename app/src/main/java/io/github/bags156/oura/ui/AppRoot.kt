@@ -61,6 +61,7 @@ sealed interface Screen {
     data object BackgroundSync : Screen
     data object Calibration : Screen
     data object Calendar : Screen
+    data object OuraAccount : Screen
     data class WorkoutDetail(val id: Long) : Screen
 }
 
@@ -161,7 +162,7 @@ class Nav {
 fun AppRoot(nav: Nav = remember { Nav() }) {
     val view by Repository.view.collectAsState()
     nav.scope = rememberCoroutineScope()
-    var onboarded by remember { mutableStateOf(Repository.prefs.onboarded || Repository.prefs.demoMode || Repository.vault.hasKey()) }
+    var onboarded by remember { mutableStateOf(Repository.prefs.onboarded || Repository.prefs.demoMode || Repository.vault.hasKey() || io.github.bags156.oura.data.OuraCloud.signedIn()) }
 
     if (!onboarded) {
         OnboardingScreen(onDone = { onboarded = true; Repository.prefs.onboarded = true })
@@ -204,6 +205,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
             Screen.BackgroundSync -> BackgroundSyncScreen(nav)
             Screen.Calibration -> CalibrationScreen(nav, view)
             Screen.Calendar -> CalendarScreen(nav, view)
+            Screen.OuraAccount -> OuraAccountScreen(nav, view)
             is Screen.WorkoutDetail -> WorkoutDetailScreen(nav, view, top.id)
         }
         return
@@ -237,7 +239,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
                 Tab.Sleep -> SleepScreen(nav, view)
                 Tab.Activity -> ActivityScreen(nav, view)
                 Tab.Health -> HealthScreen(nav, view)
-                Tab.Ring -> RingScreen(nav, view)
+                Tab.Ring -> if (Repository.prefs.cloud) CloudRingScreen(nav, view) else RingScreen(nav, view)
             }
         }
     }

@@ -1148,7 +1148,32 @@ pub fn day_detail(db: &Path, journal_path: &str, ymd: &str, tz: f64, real_now: f
     imported_day_json(d, prev, history::load_night(journal_path, day), journal_path, tz, ymd)
 }
 
+/// What a day screen needs besides the day itself (loaded once per view).
+pub(crate) struct DayCtx {
+    pub step_goal: f64,
+    pub workouts: Vec<journal::Workout>,
+    pub tags: Vec<Value>,
+    /// (unix, bpm) heart-rate samples, when the source has them
+    pub hr: Vec<(f64, f64)>,
+}
+
+impl DayCtx {
+    pub(crate) fn load(journal_path: &str, hr: Vec<(f64, f64)>) -> Self {
+        DayCtx {
+            step_goal: journal::get_setting(journal_path, "step_goal").and_then(|s| s.parse().ok()).unwrap_or(8000.0),
+            workouts: journal::workouts(journal_path).unwrap_or_default(),
+            tags: journal::tags(journal_path).unwrap_or_default(),
+            hr,
+        }
+    }
+}
+
 fn imported_day_json(d: &Day, prev: Option<&Day>, night: Option<(crate::staging::NightSignals, Vec<u8>)>, journal_path: &str, tz: f64, ymd: &str) -> Value {
+    imported_day_ctx(d, prev, night, &DayCtx::load(journal_path, vec![]), tz, ymd)
+}
+
+/// A day from Oura's own numbers (an imported export, or your Oura account).
+pub(crate) fn imported_day_ctx(d: &Day, prev: Option<&Day>, night: Option<(crate::staging::NightSignals, Vec<u8>)>, ctx: &DayCtx, tz: f64, ymd: &str) -> Value {
     let o = |k: &str| d.oura.get(k).copied();
     let contributors = |score: &str, val: &dyn Fn(&str) -> (Option<f64>, &'static str)| -> Value {
         Value::Array(
@@ -1201,7 +1226,8 @@ fn imported_day_json(d: &Day, prev: Option<&Day>, night: Option<(crate::staging:
             "avg_hr": avg_hr.map(f64::round),
             "hrv": d.avg_hrv,
             "breath": d.breath.map(round1),
-            "spo2": null,
+            "spo2": o("spo2").map(round1),
+            "breathing_disturbance": o("bdi").map(round1),
             "skin_temp": null,
             "temp_dev": d.temp_dev,
             "recovery_h": d.recovery_h[1].map(round1),
@@ -1236,7 +1262,7 @@ fn imported_day_json(d: &Day, prev: Option<&Day>, night: Option<(crate::staging:
             }),
         })
     });
-    let step_goal: f64 = journal::get_setting(journal_path, "step_goal").and_then(|s| s.parse().ok()).unwrap_or(8000.0);
+    let step_goal = ctx.step_goal;
     let activity = (d.active_kcal.is_some() || o("activity").is_some()).then(|| {
         json!({
             "score": o("activity"),
@@ -1255,14 +1281,14 @@ fn imported_day_json(d: &Day, prev: Option<&Day>, night: Option<(crate::staging:
             "steps_calibrated": false,
             "active_kcal": d.active_kcal.map(f64::round),
             "total_kcal": d.total_kcal.map(f64::round),
-            "distance_m": d.steps.map(|s| (s * 0.762).round()),
+            "distance_m": o("distance_m").or(d.steps.map(|s| s * 0.762)).map(f64::round),
             "inactive_min": d.inactive_min,
-            "low_min": null,
+            "low_min": o("low_min").map(f64::round),
             "medium_min": d.medium_min,
             "high_min": d.high_min,
             "long_inactive": d.long_inactive,
             "worn_min": null,
-            "met_15min": [],
+            "met_15min": d.met_15,
             "partial": false,
         })
     });
@@ -1277,16 +1303,17 @@ fn imported_day_json(d: &Day, prev: Option<&Day>, night: Option<(crate::staging:
     });
     let day_start = (d.day * 86_400) as f64 - tz * 3600.0;
     let day_end = day_start + 86_400.0;
-    let workouts: Vec<Value> = journal::workouts(journal_path)
-        .unwrap_or_default()
+    let workouts: Vec<Value> = ctx
+        .workouts
         .iter()
         .filter(|w| (w.start_unix as f64) >= day_start && (w.start_unix as f64) < day_end)
         .map(|w| w.to_json())
         .collect();
-    let tags: Vec<Value> = journal::tags(journal_path)
-        .unwrap_or_default()
-        .into_iter()
+    let tags: Vec<Value> = ctx
+        .tags
+        .iter()
         .filter(|t| t["unix"].as_f64().is_some_and(|u| u >= day_start && u < day_end))
+        .cloned()
         .collect();
     json!({
         "ymd": ymd,
@@ -1296,7 +1323,7 @@ fn imported_day_json(d: &Day, prev: Option<&Day>, night: Option<(crate::staging:
         "sleep": sleep,
         "activity": activity,
         "stress": stress,
-        "heart_hours": [],
+        "heart_hours": crate::cloud::heart_hours(&ctx.hr, d.day, tz),
         "workouts": workouts,
         "tags": tags,
     })

@@ -1,6 +1,11 @@
 # Oura Ring for Android
 
-A replacement for the Oura app that talks to your **Oura Ring 5** (also Gen 3 and Ring 4) directly over Bluetooth. Everything stays on your phone: there's no Oura account, membership, cloud or analytics.
+A better-looking way to see your **Oura Ring 5** data (also Gen 3 and Ring 4). It works two ways:
+
+- **Use with the Oura app (recommended).** Keep the ring set up in the Oura app as usual. This app signs in to your Oura account through Oura's official API and shows Oura's own numbers: scores, contributors, sleep stages, heart rate, stress, resilience, VO₂ max. Nothing is re-scored. Needs an Oura Membership (Oura's rule for the API).
+- **Connect to the ring directly.** Skip the Oura app entirely: this app reads the ring over Bluetooth and computes everything on the phone. No account, membership or cloud. The Oura app can't use the ring at the same time.
+
+You can switch between them under Ring → Oura account.
 
 It builds on [open_oura](https://github.com/Th0rgal/open_oura) and [open_health](https://github.com/Th0rgal/open_health) (MIT). Those projects reverse-engineered the ring's Bluetooth protocol and confirmed pairing, auth and data sync on a real Ring 5. This app adds an Android Bluetooth layer, a Readiness / Sleep / Activity scoring engine, daytime stress, workouts, tags, Health Connect export and a full Compose UI.
 
@@ -50,9 +55,25 @@ Every build is signed with the same public key in `signing/` (see `signing/READM
 
 **Publishing a release:** change `version.txt` and push.
 
-## Set up your ring
+## Use it with the Oura app
 
-You can try everything first with **Explore with demo data** (45 days of generated data). It's kept separate from your real ring data.
+You can look around first with **Look around with demo data first** (a year of generated Oura data, kept apart from yours).
+
+Oura only lets apps read your data through an API app registered to your own account. It's free and takes a couple of minutes, once:
+
+1. Open the [Oura developer portal](https://cloud.ouraring.com/oauth/applications) and sign in with your Oura account. Create a new application. Fill in any name, description, website and contact email (it's only for you).
+2. Under **Redirect URIs**, add exactly `http://localhost:47213/callback`.
+3. Tick every data scope it offers (daily, heart rate, personal, workout, session, tag, SpO₂, stress, ring configuration, heart health).
+4. Save, then copy the **Client ID** and **Client Secret**.
+5. In this app: **Use with the Oura app** → paste both → **Sign in with Oura**. Your browser opens Oura's sign-in page. After you allow access, it comes back to the app, which reads the last year of your data.
+
+After that it checks for new data in the background (Ring → Background sync) and whenever you open the app. Tokens and the client secret are stored encrypted on the phone and only sent to Oura. Tags and workouts you log here stay on the phone, because the Oura API is read-only.
+
+Data is only as fresh as your Oura account, so open the Oura app now and then to let it upload from the ring. Live heart rate and ring settings need direct mode.
+
+## Connect the ring directly
+
+You can try everything first with demo data (45 days of generated data). It's kept separate from your real ring data.
 
 Pairing takes the ring over from the Oura app:
 
@@ -69,7 +90,9 @@ To go back to the Oura app: Ring → Ring key → Factory reset, then set the ri
 
 ## Accuracy
 
-The ring measures heart beats, HRV, temperature, SpO₂, movement and its own sleep stages; those raw measurements are the same ones Oura used. The scores are where an independent app can drift from Oura, so this app **calibrates to you**:
+**With the Oura app:** every number is Oura's own, read from your account, so it matches the Oura app exactly (give or take a sync). The app's own additions are sleep debt (Oura's 14-day method against the usual need for your age), the bedtime window, and the symptom radar on Oura's nightly numbers.
+
+**Direct ring mode:** the ring measures heart beats, HRV, temperature, SpO₂, movement and its own sleep stages; those raw measurements are the same ones Oura used. The scores are where an independent app can drift from Oura, so this app **calibrates to you**:
 
 - **Import your Oura export** (Ring → *Oura history & calibration*). Every day in it pairs Oura's raw metrics with Oura's own sub-scores and scores. The app fits, per contributor, an isotonic / binned / linear curve from the raw metric to *your* Oura sub-score, re-fits the combiner weights, learns your activity-goal rule, a steps-per-minute model from your MET minutes to Oura's step counts, a calorie factor, your typical stressed/restored minutes, your resilience level cut-points, your VO₂ max anchor, and your deep/REM distribution.
 - A fitted curve is used only if it beats the built-in curve on your own history under blocked cross-validation, and the screen shows each score's held-out error before and after (e.g. *Sleep score ±0.5 pts · was ±5.7*).

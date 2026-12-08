@@ -403,7 +403,10 @@ fun BackgroundSyncScreen(nav: Nav) {
                     }, label = { Text(if (m < 60) "$m min" else "${m / 60} h") })
                 }
             }
-            Note("The ring stores about a week of data, so syncing a few times a day is plenty. Opening the app also syncs.")
+            Note(
+                if (Repository.prefs.cloud) "Checks your Oura account for new data. The Oura app uploads from the ring when it syncs; opening this app also checks."
+                else "The ring stores about a week of data, so syncing a few times a day is plenty. Opening the app also syncs.",
+            )
         }
         item {
             SectionTitle("Reliability")
@@ -651,10 +654,27 @@ fun AboutScreen(nav: Nav) {
         item {
             Text("Ring for Android", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(vertical = 8.dp))
             Note("Version ${runCatching { Repository.app.packageManager.getPackageInfo(Repository.app.packageName, 0).versionName }.getOrNull() ?: "?"} · ${coreVersion()}")
-            Text(ABOUT_TEXT, style = MaterialTheme.typography.bodyMedium, color = Palette.TextDim)
+            Text(if (Repository.prefs.cloud) ABOUT_CLOUD_TEXT else ABOUT_TEXT, style = MaterialTheme.typography.bodyMedium, color = Palette.TextDim)
         }
     }
 }
+
+const val ABOUT_CLOUD_TEXT = """
+In this mode the Oura app keeps your ring, and this app is a different way to look at the same data.
+
+How it works
+• You sign in to your Oura account through Oura's official API (OAuth), using an API app you register yourself. The sign-in tokens stay on this phone, encrypted, and only ever go to Oura.
+• Every score, contributor, sleep stage, stress and resilience level and VO₂ max you see is Oura's own — nothing is re-scored. The app adds its own views: any-date calendar, trends, sleep debt, bedtime window and the symptom radar.
+• It reads a year back on the first sync, then re-reads the last ten days (Oura revises recent scores) every so often and whenever you open the app. Tags and workouts you log here stay on this phone; the Oura API can't write.
+
+What it needs and can't do
+• The Oura API requires an active Oura Membership.
+• Data is only as fresh as your Oura account: the Oura app uploads from the ring when it syncs.
+• Live heart rate, workout tracking from the ring and ring settings are only available in direct ring mode (Ring → Oura account → switch).
+• Advisor, cardiovascular age, Health Radar and meals aren't in this view.
+
+This is an independent project, not affiliated with or endorsed by Oura. Not a medical device.
+"""
 
 const val ABOUT_TEXT = """
 This app talks to an Oura Ring (Gen 3, Ring 4 or Ring 5) directly over Bluetooth and keeps everything on your phone. No Oura account, membership or cloud.

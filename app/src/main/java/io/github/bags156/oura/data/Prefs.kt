@@ -24,6 +24,35 @@ class Prefs(context: Context) {
         get() = p.getBoolean("demo_mode", false)
         set(v) = p.edit().putBoolean("demo_mode", v).apply()
 
+    /**
+     * Where the data comes from: "cloud" = your Oura account (the Oura app keeps the
+     * ring; this app reads Oura's numbers through the Oura API), "ring" = this app
+     * talks to the ring over Bluetooth instead of the Oura app.
+     */
+    var source: String
+        get() = p.getString("source", null) ?: "ring"
+        set(v) = p.edit().putString("source", v).apply()
+
+    val cloud: Boolean get() = source == "cloud"
+
+    var lastCloudSyncUnix: Long
+        get() = p.getLong("last_cloud_sync_unix", 0L)
+        set(v) = p.edit().putLong("last_cloud_sync_unix", v).apply()
+
+    var lastCloudError: String?
+        get() = p.getString("last_cloud_error", null)
+        set(v) = p.edit().putString("last_cloud_error", v).apply()
+
+    /** The first big fetch (a year back) finished. */
+    var cloudBackfilled: Boolean
+        get() = p.getBoolean("cloud_backfilled", false)
+        set(v) = p.edit().putBoolean("cloud_backfilled", v).apply()
+
+    /** How far back the first fetch goes. */
+    var cloudBackfillDays: Int
+        get() = p.getInt("cloud_backfill_days", 365)
+        set(v) = p.edit().putInt("cloud_backfill_days", v).apply()
+
     var onboarded: Boolean
         get() = p.getBoolean("onboarded", false)
         set(v) = p.edit().putBoolean("onboarded", v).apply()

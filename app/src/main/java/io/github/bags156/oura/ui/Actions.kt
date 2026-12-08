@@ -31,6 +31,15 @@ object Actions {
     fun toast(context: Context, msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
 
     fun syncNow(context: Context) {
+        val prefs = Repository.prefs
+        if (prefs.cloud) {
+            when {
+                prefs.demoMode -> toast(context, "Demo mode — sign in to your Oura account to see your data")
+                !io.github.bags156.oura.data.OuraCloud.signedIn() -> toast(context, "Sign in to your Oura account first (Ring tab)")
+                else -> Repository.syncCloudAsync(context)
+            }
+            return
+        }
         if (Repository.prefs.demoMode) {
             toast(context, "Demo mode — pair your ring to sync real data")
             return

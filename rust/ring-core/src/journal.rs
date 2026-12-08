@@ -52,6 +52,18 @@ CREATE TABLE IF NOT EXISTS phone_steps (
     hour INTEGER PRIMARY KEY,
     steps REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS oura_api (
+    collection TEXT NOT NULL,
+    id TEXT NOT NULL,
+    day INTEGER,
+    json TEXT NOT NULL,
+    PRIMARY KEY (collection, id)
+);
+CREATE TABLE IF NOT EXISTS oura_api_hr (
+    unix INTEGER PRIMARY KEY,
+    bpm REAL NOT NULL,
+    source TEXT
+);
 CREATE TABLE IF NOT EXISTS oura_nights (
     day INTEGER PRIMARY KEY,
     json TEXT NOT NULL

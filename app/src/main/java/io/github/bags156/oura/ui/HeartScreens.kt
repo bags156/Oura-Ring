@@ -61,11 +61,15 @@ fun HeartScreen(nav: Nav, view: AppView?) {
                 }
             }
         }
-        item {
-            Spacer(Modifier.height(10.dp))
-            Button(onClick = { nav.push(Screen.Live) }, colors = ButtonDefaults.buttonColors(containerColor = Palette.Heart, contentColor = Palette.Bg)) {
-                Text("Measure live heart rate")
+        if (!Repository.prefs.cloud) {
+            item {
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = { nav.push(Screen.Live) }, colors = ButtonDefaults.buttonColors(containerColor = Palette.Heart, contentColor = Palette.Bg)) {
+                    Text("Measure live heart rate")
+                }
             }
+        } else {
+            item { Note("Heart rate in 5-minute steps, as your ring reported it to Oura.") }
         }
         day?.sleep?.let { s ->
             item {
@@ -157,6 +161,11 @@ fun WorkoutScreen(nav: Nav) {
             item {
                 Spacer(Modifier.height(12.dp))
                 if (st.message.isNotBlank()) Banner(st.message, Palette.Readiness)
+                if (Repository.prefs.cloud) {
+                    Text("Workouts come from the Oura app.", style = MaterialTheme.typography.bodyLarge)
+                    Note("Start a workout in the Oura app (or let it detect one) and it shows up here after the next sync. You can also log one here; it stays on this phone.")
+                    OutlinedButton(onClick = { manual = true }, modifier = Modifier.padding(top = 8.dp)) { Text("Log a past workout") }
+                } else {
                 Text("Track a workout with live heart rate from your ring.", style = MaterialTheme.typography.bodyLarge)
                 Note("Heart rate, duration and calories are recorded on your phone. Keep the phone within Bluetooth range (about 10 m).")
                 Spacer(Modifier.height(10.dp))
@@ -168,6 +177,7 @@ fun WorkoutScreen(nav: Nav) {
                 ) { Text("Start tracking") }
                 if (!canTrack) Note("Pair your ring to track workouts live.")
                 OutlinedButton(onClick = { manual = true }, modifier = Modifier.padding(top = 8.dp)) { Text("Log a past workout") }
+                }
             }
         } else {
             item {

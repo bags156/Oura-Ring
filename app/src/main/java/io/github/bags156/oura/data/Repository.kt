@@ -3,6 +3,10 @@ package io.github.bags156.oura.data
 import android.content.Context
 import android.net.Uri
 import io.github.bags156.oura.core.appViewJson
+import io.github.bags156.oura.core.cloudDayJson
+import io.github.bags156.oura.core.cloudStatus
+import io.github.bags156.oura.core.cloudViewJson
+import io.github.bags156.oura.core.cloudWriteDemo
 import io.github.bags156.oura.core.dayDetailJson
 import io.github.bags156.oura.core.getProfileJson
 import io.github.bags156.oura.core.journalGetSetting
@@ -33,6 +37,8 @@ import org.json.JSONObject
  *
  * Real ring data:  files/ring/oura.db (+ profile.json, feature_modes.json) and journal.db
  * Demo data:       files/demo/… (same layout; never mixed with the real ring)
+ * Oura account:    files/cloud/journal.db (what the Oura API returned + your tags)
+ * Account demo:    files/cloud_demo/journal.db
  */
 object Repository {
     lateinit var app: Context
@@ -53,6 +59,7 @@ object Repository {
         app = context.applicationContext
         prefs = Prefs(app)
         vault = KeyVault(app)
+        OuraCloud.init(app)
         scope.launch {
             // show the last computed view immediately, then recompute
             runCatching {
@@ -64,7 +71,18 @@ object Repository {
     }
 
     private fun dir(name: String): File = File(app.filesDir, name).apply { mkdirs() }
-    private val activeDir: File get() = dir(if (prefs.demoMode) "demo" else "ring")
+    private val activeDir: File
+        get() = dir(
+            when {
+                prefs.cloud && prefs.demoMode -> "cloud_demo"
+                prefs.cloud -> "cloud"
+                prefs.demoMode -> "demo"
+                else -> "ring"
+            },
+        )
+
+    /** Your Oura account's store — fetches always write here, even in demo mode. */
+    val cloudJournalPath: String get() = File(dir("cloud"), "journal.db").path
 
     /** The database the UI reads (demo or real). */
     val dbPath: String get() = File(activeDir, "oura.db").path
@@ -80,6 +98,7 @@ object Repository {
 
     /** Pull the phone's step counts from Health Connect (at most every 3 hours). */
     suspend fun syncPhoneSteps(force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (prefs.cloud) return@withContext
         if (!prefs.phoneSteps || prefs.demoMode) return@withContext
         val now = System.currentTimeMillis() / 1000
         if (!force && now - prefs.lastPhoneStepsUnix < 3 * 3600) return@withContext
@@ -94,7 +113,7 @@ object Repository {
             _refreshing.value = true
             try {
                 val t0 = System.currentTimeMillis()
-                val json = appViewJson(dbPath, journalPath, tzHours(), 120u)
+                val json = if (prefs.cloud) cloudViewJson(journalPath, tzHours(), 120u) else appViewJson(dbPath, journalPath, tzHours(), 120u)
                 val obj = JSONObject(json)
                 _view.value = AppView(obj)
                 runCatching { cacheFile().writeText(json) }
@@ -111,9 +130,41 @@ object Repository {
         scope.launch { refresh() }
     }
 
+    /** Pull from your Oura account in the background (no-op in demo / when signed out). */
+    fun syncCloudAsync(context: Context, full: Boolean = false) {
+        if (!prefs.cloud || prefs.demoMode || !OuraCloud.signedIn()) return
+        scope.launch { OuraCloud.sync(context.applicationContext, full) }
+    }
+
+    /** Switch between your Oura account ("cloud") and the ring over Bluetooth ("ring"). */
+    suspend fun setSource(source: String) = withContext(Dispatchers.IO) {
+        if (prefs.source == source) return@withContext
+        prefs.source = source
+        _view.value = null
+        if (prefs.demoMode) ensureDemoData()
+        refresh()
+    }
+
+    /** What's stored from your Oura account. */
+    fun cloudStatusJson(): JSONObject = runCatching { JSONObject(cloudStatus(cloudJournalPath)) }.getOrDefault(JSONObject())
+
     /** Switch to the demo database (generating it the first time). */
     suspend fun enterDemo() = withContext(Dispatchers.IO) {
         prefs.demoMode = true
+        ensureDemoData()
+        _view.value = null
+        refresh()
+    }
+
+    private fun ensureDemoData() {
+        if (prefs.cloud) {
+            val empty = runCatching { JSONObject(cloudStatus(journalPath)).optJSONObject("last") == null }.getOrDefault(true)
+            if (empty) {
+                runCatching { cloudWriteDemo(journalPath, 365u, tzHours()) }
+                    .onFailure { RingLog.d("data", "account demo failed: ${it.message}") }
+            }
+            return
+        }
         val db = dbPath
         if (!File(db).exists()) {
             runCatching {
@@ -122,8 +173,6 @@ object Repository {
                 importDemoHistory()
             }.onFailure { RingLog.d("data", "demo data failed: ${it.message}") }
         }
-        _view.value = null
-        refresh()
     }
 
     suspend fun leaveDemo() = withContext(Dispatchers.IO) {
@@ -135,8 +184,12 @@ object Repository {
     suspend fun regenerateDemo() = withContext(Dispatchers.IO) {
         if (!prefs.demoMode) return@withContext
         runCatching {
-            writeDemoData(dbPath, 45u, tzHours())
-            importDemoHistory()
+            if (prefs.cloud) {
+                cloudWriteDemo(journalPath, 365u, tzHours())
+            } else {
+                writeDemoData(dbPath, 45u, tzHours())
+                importDemoHistory()
+            }
         }
         refresh()
     }
@@ -151,7 +204,11 @@ object Repository {
 
     /** Any date's day view (the ring's data as of that day, or your Oura history). */
     suspend fun dayDetail(ymd: String): DayView = withContext(Dispatchers.Default) {
-        DayView(runCatching { JSONObject(dayDetailJson(dbPath, journalPath, ymd, tzHours())) }.getOrDefault(JSONObject().put("ymd", ymd).put("empty", true)))
+        DayView(
+            runCatching {
+                JSONObject(if (prefs.cloud) cloudDayJson(journalPath, ymd, tzHours()) else dayDetailJson(dbPath, journalPath, ymd, tzHours()))
+            }.getOrDefault(JSONObject().put("ymd", ymd).put("empty", true)),
+        )
     }
 
     // Oura history import + calibration ----------------------------------------

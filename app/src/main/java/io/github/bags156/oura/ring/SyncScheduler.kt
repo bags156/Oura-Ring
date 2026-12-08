@@ -16,7 +16,8 @@ object SyncScheduler {
     fun ensureScheduled(context: Context) {
         val prefs = Repository.prefs
         val wm = WorkManager.getInstance(context)
-        if (!prefs.backgroundSync || prefs.demoMode || !Repository.vault.hasKey()) {
+        val connected = if (prefs.cloud) io.github.bags156.oura.data.OuraCloud.signedIn() else Repository.vault.hasKey()
+        if (!prefs.backgroundSync || prefs.demoMode || !connected) {
             wm.cancelUniqueWork(NAME)
             return
         }
@@ -31,6 +32,12 @@ object SyncScheduler {
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val prefs = Repository.prefs
+        if (prefs.cloud) {
+            if (!prefs.backgroundSync || prefs.demoMode || !io.github.bags156.oura.data.OuraCloud.signedIn()) return Result.success()
+            RingLog.d("work", "background Oura sync")
+            io.github.bags156.oura.data.OuraCloud.sync(applicationContext)
+            return Result.success()
+        }
         if (!prefs.backgroundSync || prefs.demoMode || !Repository.vault.hasKey()) return Result.success()
         if (RingManager.activity.value.busy || WorkoutTracker.state.value.active) return Result.success()
         RingLog.d("work", "background sync")

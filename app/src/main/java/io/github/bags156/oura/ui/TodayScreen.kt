@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.bags156.oura.data.AppView
 import io.github.bags156.oura.data.DayView
+import io.github.bags156.oura.data.OuraCloud
 import io.github.bags156.oura.data.Repository
 import io.github.bags156.oura.data.num
 import io.github.bags156.oura.ring.RingManager
@@ -70,8 +71,13 @@ fun DayHeader(nav: Nav, view: AppView?, showSync: Boolean = true) {
             Icon(AppIcons.Calendar, "Calendar", tint = Palette.TextDim)
         }
         if (showSync) {
-            IconButton(onClick = { gate { Actions.syncNow(context) } }, enabled = !activity.busy) {
-                Icon(AppIcons.Refresh, "Sync", tint = if (activity.busy) Palette.TextFaint else Palette.Text)
+            val cloud by OuraCloud.state.collectAsState()
+            val busy = if (Repository.prefs.cloud) cloud.busy else activity.busy
+            IconButton(
+                onClick = { if (Repository.prefs.cloud) Actions.syncNow(context) else gate { Actions.syncNow(context) } },
+                enabled = !busy,
+            ) {
+                Icon(AppIcons.Refresh, "Sync", tint = if (busy) Palette.TextFaint else Palette.Text)
             }
         }
     }
@@ -90,6 +96,7 @@ fun ArchiveNote(nav: Nav) {
             when {
                 loading != null -> "Loading…"
                 a?.empty == true -> "No data for this date."
+                a?.source == "oura" && Repository.prefs.cloud -> "Oura's scores and stages for this day."
                 a?.source == "oura" -> "From your imported Oura history — Oura's own scores and stages."
                 else -> "Scored as of this day."
             },
@@ -125,6 +132,10 @@ fun DayPager(nav: Nav, view: AppView?) {
 fun SyncStatusLine() {
     val activity by RingManager.activity.collectAsState()
     val prefs = Repository.prefs
+    if (prefs.cloud) {
+        CloudSyncStatusLine()
+        return
+    }
     if (activity.busy) {
         Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
             val detail = buildString {
@@ -159,8 +170,13 @@ fun TodayScreen(nav: Nav, view: AppView?) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
         item { DayHeader(nav, view) }
         item {
-            if (prefs.demoMode) Banner("You're exploring demo data.", Palette.Sleep, "Pair ring") { nav.push(Screen.Pair) }
-            if (!prefs.demoMode && !Repository.vault.hasKey()) Banner("No ring paired yet.", Palette.Warn, "Pair") { nav.push(Screen.Pair) }
+            if (prefs.cloud) {
+                if (prefs.demoMode) Banner("You're exploring demo data.", Palette.Sleep, "Connect Oura") { nav.push(Screen.OuraAccount) }
+                if (!prefs.demoMode && !OuraCloud.signedIn()) Banner("Not connected to your Oura account.", Palette.Warn, "Sign in") { nav.push(Screen.OuraAccount) }
+            } else {
+                if (prefs.demoMode) Banner("You're exploring demo data.", Palette.Sleep, "Pair ring") { nav.push(Screen.Pair) }
+                if (!prefs.demoMode && !Repository.vault.hasKey()) Banner("No ring paired yet.", Palette.Warn, "Pair") { nav.push(Screen.Pair) }
+            }
             if (view?.restActive == true) {
                 Banner("Rest mode is on — activity goals are paused.", Palette.Readiness, "Turn off") { scope.launch { Actions.setRestMode(false) } }
             }
@@ -254,7 +270,7 @@ fun TodayScreen(nav: Nav, view: AppView?) {
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.weight(1f),
                     )
-                    OutlinedButton(onClick = { nav.push(Screen.Live) }) { Text("Live") }
+                    if (!Repository.prefs.cloud) OutlinedButton(onClick = { nav.push(Screen.Live) }) { Text("Live") }
                 }
                 if (day.heartHours.isNotEmpty()) HourBars(day.heartHours, Modifier.padding(top = 10.dp), height = 80.dp)
             }
@@ -334,7 +350,7 @@ fun TodayScreen(nav: Nav, view: AppView?) {
                 ) {
                     Icon(AppIcons.Play, null)
                     Spacer(Modifier.width(6.dp))
-                    Text("Start a workout")
+                    Text(if (Repository.prefs.cloud) "Log a workout" else "Start a workout")
                 }
             } else if (day.workouts.isEmpty()) {
                 Note("No workouts this day.")

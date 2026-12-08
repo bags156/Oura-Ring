@@ -1,0 +1,1003 @@
+//! "Use with the Oura app" mode: the official Oura app keeps the ring, and this app
+//! reads your numbers from the Oura API v2 and shows them in its own UI.
+//!
+//! The phone does the HTTP (OAuth, paging); this module only stores what came back
+//! and turns it into the same view JSON the ring mode produces, so every screen works
+//! unchanged. Every number shown here is Oura's own: their scores, their contributors,
+//! their hypnogram, resilience, stress and VO₂ max.
+//!
+//! Storage (in the mode's own `journal.db`):
+//! * `oura_api(collection, id, day, json)` — raw documents, upserted by id, so a
+//!   re-fetch of the last week replaces what Oura has since revised;
+//! * `oura_api_hr(unix, bpm, source)` — the 5-minute heart-rate stream (recent weeks).
+//!
+//! After a fetch, [`rebuild`] re-derives `oura_history` / `oura_nights` / Oura
+//! workouts from the stored documents with the export importer
+//! ([`history::parse_groups`]), which already understands API-v2-shaped rows.
+
+use std::collections::BTreeMap;
+
+use rusqlite::params;
+use serde_json::{json, Value};
+
+use crate::calib::{self, Day};
+use crate::history::{self, Row};
+use crate::journal;
+use crate::view;
+
+/// Collections the importer turns into days, nights and workouts.
+const DAY_COLLECTIONS: &[&str] = &[
+    "daily_sleep",
+    "daily_readiness",
+    "daily_activity",
+    "sleep",
+    "daily_stress",
+    "daily_resilience",
+    "daily_spo2",
+    "vo2_max",
+    "workout",
+];
+
+/// Heart-rate samples older than this are dropped (the stream is 288 rows a day).
+const HR_KEEP_DAYS: i64 = 60;
+
+fn canonical(collection: &str) -> String {
+    collection.trim().trim_matches('/').to_ascii_lowercase()
+}
+
+/// Unix seconds of an ISO-8601 timestamp (`…+02:00`, `…Z`, or naive = `tz`).
+fn unix_of(s: &str, tz: f64) -> Option<f64> {
+    let (naive, off) = history::parse_ts(s)?;
+    Some(naive - off.unwrap_or(tz * 3600.0))
+}
+
+fn day_number(ymd: &str) -> Option<i64> {
+    let p: Vec<i64> = ymd.get(..10)?.split('-').filter_map(|x| x.parse().ok()).collect();
+    if p.len() != 3 {
+        return None;
+    }
+    Some(days_from_civil(p[0], p[1], p[2]))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn ymd_of(day: i64) -> String {
+    let z = day + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn local_day(unix: f64, tz: f64) -> i64 {
+    ((unix + tz * 3600.0) / 86_400.0).floor() as i64
+}
+
+fn hm(unix: f64, tz: f64) -> String {
+    let sod = ((unix + tz * 3600.0) as i64).rem_euclid(86_400);
+    format!("{:02}:{:02}", sod / 3600, (sod % 3600) / 60)
+}
+
+/// Store one response page (`{"data": [...], "next_token": …}`, or a single document
+/// such as `personal_info`). Returns how many documents were stored.
+pub fn store(journal_path: &str, collection: &str, body: &str, tz: f64) -> Result<usize, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("Oura sent something that isn't JSON: {e}"))?;
+    let docs: Vec<Value> = match v.get("data") {
+        Some(Value::Array(a)) => a.clone(),
+        Some(_) => return Err("Unexpected response shape".into()),
+        None if v.is_object() => vec![v.clone()],
+        None => return Err("Unexpected response shape".into()),
+    };
+    let col = canonical(collection);
+    let mut c = journal::open(journal_path).map_err(|e| e.to_string())?;
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    let mut n = 0;
+    if col == "heartrate" {
+        {
+            let mut st = tx
+                .prepare("INSERT OR REPLACE INTO oura_api_hr (unix, bpm, source) VALUES (?1, ?2, ?3)")
+                .map_err(|e| e.to_string())?;
+            for d in &docs {
+                let (Some(t), Some(bpm)) = (d["timestamp"].as_str().and_then(|s| unix_of(s, tz)), d["bpm"].as_f64())
+                else {
+                    continue;
+                };
+                if (25.0..=230.0).contains(&bpm) {
+                    st.execute(params![t as i64, bpm, d["source"].as_str()])
+                        .map_err(|e| e.to_string())?;
+                    n += 1;
+                }
+            }
+        }
+        let cutoff = docs
+            .iter()
+            .filter_map(|d| d["timestamp"].as_str().and_then(|s| unix_of(s, tz)))
+            .fold(f64::MIN, f64::max)
+            - (HR_KEEP_DAYS * 86_400) as f64;
+        if cutoff > 0.0 {
+            tx.execute("DELETE FROM oura_api_hr WHERE unix < ?1", [cutoff as i64])
+                .map_err(|e| e.to_string())?;
+        }
+    } else {
+        let mut st = tx
+            .prepare("INSERT OR REPLACE INTO oura_api (collection, id, day, json) VALUES (?1, ?2, ?3, ?4)")
+            .map_err(|e| e.to_string())?;
+        for d in &docs {
+            let Some(obj) = d.as_object() else { continue };
+            let id = ["id", "timestamp", "day", "start_datetime"]
+                .iter()
+                .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
+                .map(str::to_string)
+                .unwrap_or_else(|| "_".into());
+            let day = ["day", "start_day", "timestamp", "start_datetime"]
+                .iter()
+                .find_map(|k| obj.get(*k).and_then(|x| x.as_str()).and_then(day_number));
+            st.execute(params![col, id, day, d.to_string()])
+                .map_err(|e| e.to_string())?;
+            n += 1;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Drop documents of `collection` from `from_ymd` on that a fresh fetch no longer
+/// returned (deleted in Oura). Call before storing a re-fetched window.
+pub fn forget_window(journal_path: &str, collection: &str, from_ymd: &str) -> Result<(), String> {
+    let Some(from) = day_number(from_ymd) else {
+        return Ok(());
+    };
+    let c = journal::open(journal_path).map_err(|e| e.to_string())?;
+    c.execute(
+        "DELETE FROM oura_api WHERE collection = ?1 AND day >= ?2",
+        params![canonical(collection), from],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn docs(journal_path: &str, collection: &str) -> Vec<Value> {
+    let Ok(c) = journal::open(journal_path) else {
+        return vec![];
+    };
+    let Ok(mut st) = c.prepare("SELECT json FROM oura_api WHERE collection = ?1 ORDER BY day, id") else {
+        return vec![];
+    };
+    st.query_map([canonical(collection)], |r| r.get::<_, String>(0))
+        .map(|rows| rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect())
+        .unwrap_or_default()
+}
+
+fn latest_doc(journal_path: &str, collection: &str) -> Option<Value> {
+    let c = journal::open(journal_path).ok()?;
+    let s: String = c
+        .query_row(
+            "SELECT json FROM oura_api WHERE collection = ?1 ORDER BY day DESC, id DESC LIMIT 1",
+            [canonical(collection)],
+            |r| r.get(0),
+        )
+        .ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+/// An API document as an importer row: normalised keys, nested values as JSON text.
+fn row_of(doc: &Value) -> Row {
+    let mut r = Row::new();
+    if let Some(o) = doc.as_object() {
+        for (k, v) in o {
+            let text = match v {
+                Value::Null => continue,
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                other => other.to_string(),
+            };
+            r.insert(history::norm(k), text);
+        }
+    }
+    r
+}
+
+/// Re-derive days, nights and Oura's workouts from the stored documents.
+pub fn rebuild(journal_path: &str, tz: f64, now_unix: f64) -> Result<Value, String> {
+    let groups: Vec<(String, Vec<Row>)> = DAY_COLLECTIONS
+        .iter()
+        .map(|c| {
+            (
+                c.to_string(),
+                docs(journal_path, c).iter().map(row_of).collect::<Vec<_>>(),
+            )
+        })
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect();
+    if groups.is_empty() {
+        history::save_history(journal_path, &[]).map_err(|e| e.to_string())?;
+        history::save_nights(journal_path, &[]).map_err(|e| e.to_string())?;
+        return Ok(json!({ "days": 0 }));
+    }
+    let parsed = history::parse_groups(groups, tz)?;
+    history::save_history(journal_path, &parsed.days).map_err(|e| e.to_string())?;
+    history::save_nights(journal_path, &parsed.nights).map_err(|e| e.to_string())?;
+    let existing = journal::workouts(journal_path).unwrap_or_default();
+    let mut added = 0;
+    for w in &parsed.workouts {
+        if !existing.iter().any(|e| (e.start_unix - w.start_unix).abs() < 120)
+            && journal::save_workout(journal_path, w).is_ok()
+        {
+            added += 1;
+        }
+    }
+    let status = json!({
+        "synced_unix": now_unix,
+        "days": parsed.days.len(),
+        "first_ymd": parsed.days.first().map(|d| ymd_of(d.day)),
+        "last_ymd": parsed.days.last().map(|d| ymd_of(d.day)),
+        "nights": parsed.nights.len(),
+        "workouts_added": added,
+    });
+    let _ = journal::set_setting(journal_path, "oura_cloud", &status.to_string());
+    Ok(status)
+}
+
+/// What's stored: counts per collection, the date range, the last sync.
+pub fn status(journal_path: &str) -> Value {
+    let mut counts = serde_json::Map::new();
+    if let Ok(c) = journal::open(journal_path) {
+        if let Ok(mut st) = c.prepare("SELECT collection, COUNT(*) FROM oura_api GROUP BY collection") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for (k, n) in rows.flatten() {
+                    counts.insert(k, json!(n));
+                }
+            }
+        }
+        if let Ok(n) = c.query_row("SELECT COUNT(*) FROM oura_api_hr", [], |r| r.get::<_, i64>(0)) {
+            counts.insert("heartrate".into(), json!(n));
+        }
+    }
+    let last = journal::get_setting(journal_path, "oura_cloud")
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null);
+    json!({ "collections": counts, "last": last })
+}
+
+/// Forget everything fetched from Oura (tags and workouts logged here are kept).
+pub fn clear(journal_path: &str) -> Result<(), String> {
+    let c = journal::open(journal_path).map_err(|e| e.to_string())?;
+    for sql in [
+        "DELETE FROM oura_api",
+        "DELETE FROM oura_api_hr",
+        "DELETE FROM oura_history",
+        "DELETE FROM oura_nights",
+        "DELETE FROM workouts WHERE source = 'oura'",
+        "DELETE FROM settings WHERE key = 'oura_cloud'",
+    ] {
+        c.execute(sql, []).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn hr_since(journal_path: &str, since: f64) -> Vec<(f64, f64)> {
+    let Ok(c) = journal::open(journal_path) else {
+        return vec![];
+    };
+    let Ok(mut st) = c.prepare("SELECT unix, bpm FROM oura_api_hr WHERE unix >= ?1 ORDER BY unix") else {
+        return vec![];
+    };
+    st.query_map([since as i64], |r| {
+        Ok((r.get::<_, i64>(0)? as f64, r.get::<_, f64>(1)?))
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
+}
+
+/// Hourly low / median / high for one local day, in the ring view's shape.
+pub(crate) fn heart_hours(hr: &[(f64, f64)], day: i64, tz: f64) -> Vec<Value> {
+    let mut by_hour: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+    for &(t, bpm) in hr {
+        if local_day(t, tz) == day {
+            let h = (((t + tz * 3600.0) as i64).rem_euclid(86_400)) / 3600;
+            by_hour.entry(h).or_default().push(bpm);
+        }
+    }
+    by_hour
+        .into_iter()
+        .map(|(h, mut v)| {
+            v.sort_by(f64::total_cmp);
+            json!({
+                "hour": h,
+                "low": v[0].round(),
+                "high": v[v.len() - 1].round(),
+                "median": v[v.len() / 2].round(),
+                "count": v.len(),
+            })
+        })
+        .collect()
+}
+
+/// Everything the day screens need, for one date.
+pub fn day_json(journal_path: &str, ymd: &str, tz: f64, now_unix: f64) -> Value {
+    let Some(day) = day_number(ymd) else {
+        return json!({ "ymd": ymd, "empty": true });
+    };
+    let history = history::load_history(journal_path);
+    let ctx = view::DayCtx::load(
+        journal_path,
+        hr_since(journal_path, ((day - 1) * 86_400) as f64 - 86_400.0),
+    );
+    let Some(i) = history.iter().position(|d| d.day == day) else {
+        return json!({ "ymd": ymd, "empty": true });
+    };
+    let prev = i.checked_sub(1).map(|p| &history[p]).filter(|p| p.day == day - 1);
+    let mut v = view::imported_day_ctx(&history[i], prev, history::load_night(journal_path, day), &ctx, tz, ymd);
+    let today = local_day(now_unix, tz);
+    v["is_today"] = json!(day == today);
+    if let Some(a) = v.get_mut("activity").filter(|a| a.is_object()) {
+        a["partial"] = json!(day == today);
+    }
+    v
+}
+
+fn f(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|x| x.is_finite())
+}
+
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    Some(v[v.len() / 2])
+}
+
+/// The whole app view from your Oura account, in the ring view's schema.
+pub fn view_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize) -> Value {
+    let today = local_day(now_unix, tz);
+    let history = history::load_history(journal_path);
+    let personal = latest_doc(journal_path, "personal_info").unwrap_or(Value::Null);
+    let age = f(&personal["age"]).unwrap_or(40.0);
+    let female = personal["biological_sex"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("female"));
+    let need_h = history::sleep_need_h(age);
+    let since = ((today - 45) * 86_400) as f64 - tz * 3600.0;
+    let hr = hr_since(journal_path, since);
+    let ctx = view::DayCtx::load(journal_path, hr.clone());
+    let nights: BTreeMap<i64, (crate::staging::NightSignals, Vec<u8>)> = {
+        let from = today - max_days as i64 - 1;
+        history
+            .iter()
+            .filter(|d| d.day >= from)
+            .filter_map(|d| history::load_night(journal_path, d.day).map(|n| (d.day, n)))
+            .collect()
+    };
+
+    // days, newest first
+    let pos: BTreeMap<i64, usize> = history.iter().enumerate().map(|(i, d)| (d.day, i)).collect();
+    let mut days_json = Vec::new();
+    for d in history.iter().rev().filter(|d| d.day <= today).take(max_days.max(1)) {
+        let prev = pos.get(&(d.day - 1)).map(|&i| &history[i]);
+        let mut v = view::imported_day_ctx(d, prev, nights.get(&d.day).cloned(), &ctx, tz, &ymd_of(d.day));
+        v["is_today"] = json!(d.day == today);
+        if let Some(a) = v.get_mut("activity").filter(|a| a.is_object()) {
+            a["partial"] = json!(d.day == today);
+        }
+        days_json.push(v);
+    }
+
+    // trends (oldest → newest), last year
+    let mut trends: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for d in history.iter().filter(|d| d.day > today - 365) {
+        let ymd = ymd_of(d.day);
+        let o = |k: &str| d.oura.get(k).copied();
+        for (k, v) in [
+            ("readiness", o("readiness")),
+            ("activity", o("activity")),
+            ("sleep", o("sleep")),
+            ("rhr", d.lowest_hr),
+            ("hrv", d.avg_hrv),
+            ("temp_dev", d.temp_dev),
+            ("spo2", o("spo2")),
+            ("breath", d.breath),
+            ("total_sleep_min", d.total_sleep_min),
+            ("deep_min", d.deep_min),
+            ("rem_min", d.rem_min),
+            ("efficiency", d.efficiency),
+            ("bedtime_h", d.bed_start_h),
+            ("steps", d.steps),
+            ("active_kcal", d.active_kcal),
+            ("inactive_min", d.inactive_min),
+            ("stressed_min", d.stressed_min),
+            ("restored_min", d.restored_min),
+        ] {
+            if let Some(v) = v.filter(|x| x.is_finite()) {
+                trends
+                    .entry(k)
+                    .or_default()
+                    .push(json!([ymd, (v * 10.0).round() / 10.0]));
+            }
+        }
+    }
+
+    let calendar: Vec<Value> = history
+        .iter()
+        .map(|d| json!([ymd_of(d.day), d.oura.get("readiness"), d.oura.get("sleep"), "o"]))
+        .collect();
+
+    // sleep debt: Oura's 14-day method against an age-based need
+    let sleep_debt = {
+        use oura_analysis::ported::sleep_debt::{sleep_debt, SleepDebtConfig};
+        let asleep: BTreeMap<i64, i32> = history
+            .iter()
+            .filter_map(|d| d.total_sleep_min.map(|m| (d.day, (m * 60.0) as i32)))
+            .collect();
+        match asleep.keys().next_back().copied() {
+            Some(anchor) if anchor >= today - 2 => {
+                let need_s = (need_h * 3600.0) as i32;
+                let window = |day: i64| -> Vec<i32> {
+                    (day - 13..=day)
+                        .rev()
+                        .map(|d| asleep.get(&d).copied().unwrap_or(0))
+                        .collect()
+                };
+                let mut days = vec![];
+                for day in anchor - 13..=anchor {
+                    let actual = window(day);
+                    let debt = sleep_debt(&actual, &[need_s; 14], &SleepDebtConfig::default());
+                    let total = asleep.get(&day).copied();
+                    days.push(json!({
+                        "date": ymd_of(day),
+                        "total_sleep_min": total.map(|s| (s as f64 / 60.0).round()),
+                        "sleep_need_min": (need_h * 60.0).round(),
+                        "shortfall_min": total.map(|s| ((need_s - s) as f64 / 60.0).round()),
+                        "cumulative_debt_min": debt.valid.then(|| (debt.debt_s as f64 / 60.0).round()),
+                    }));
+                }
+                let actual = window(anchor);
+                let debt = sleep_debt(&actual, &[need_s; 14], &SleepDebtConfig::default());
+                let debt_min = if debt.valid {
+                    (debt.debt_s as f64 / 60.0).round()
+                } else {
+                    0.0
+                };
+                json!({
+                    "debt_min": debt_min,
+                    "valid": debt.valid,
+                    "need_h": need_h,
+                    "need_source": "age",
+                    "valid_days": actual.iter().filter(|&&s| s > 0).count(),
+                    "window_days": 14,
+                    "state": match debt_min { d if d >= 540.0 => "high", d if d >= 360.0 => "moderate", d if d >= 180.0 => "low", _ => "none" },
+                    "days": days,
+                })
+            }
+            _ => json!({ "valid": false, "debt_min": 0, "need_h": need_h, "days": [] }),
+        }
+    };
+
+    // symptom radar on Oura's nightly numbers
+    let symptoms = {
+        use oura_summary::symptoms::{symptom_signs, NightBiomarkers};
+        let marks: Vec<(i64, NightBiomarkers)> = history
+            .iter()
+            .filter(|d| d.day > today - 60 && (d.lowest_hr.is_some() || d.temp_dev.is_some()))
+            .map(|d| {
+                (
+                    d.day,
+                    NightBiomarkers {
+                        skin_temp: d.temp_dev,
+                        lowest_hr: d.lowest_hr,
+                        hrv_ms: d.avg_hrv,
+                        breath_rate: d.breath,
+                    },
+                )
+            })
+            .collect();
+        match marks.split_last() {
+            Some(((day, tonight), rest)) if *day >= today - 1 => {
+                let hist: Vec<NightBiomarkers> = rest.iter().map(|(_, m)| *m).collect();
+                symptom_signs(*tonight, &hist, &ymd_of(*day))
+            }
+            _ => json!({ "available": false, "status": "MISSING_LAST_NIGHT_SLEEP" }),
+        }
+    };
+
+    // resilience: Oura's own level and contributors (latest day that has one)
+    let resilience = match history.iter().rev().find(|d| d.oura.contains_key("resilience_level")) {
+        Some(d) if d.day >= today - 3 => {
+            let o = |k: &str| d.oura.get(k).copied();
+            let idx = o("resilience_level").unwrap_or(1.0) as usize;
+            json!({
+                "available": true,
+                "level": calib::LEVELS.get(idx.saturating_sub(1)).copied().unwrap_or("—"),
+                "sleep_recovery": o("resilience.sleep_recovery").map(f64::round),
+                "daytime_recovery": o("resilience.daytime_recovery").map(f64::round),
+                "stress_load": o("resilience.stress").map(f64::round),
+                "ymd": ymd_of(d.day),
+                "source": "oura",
+                "calibrated": false,
+            })
+        }
+        _ => json!({ "available": false, "days": 0, "source": "oura" }),
+    };
+
+    // VO₂ max: Oura's latest estimate
+    let rhr_now = median(history.iter().rev().take(14).filter_map(|d| d.lowest_hr).collect());
+    let vo2 = history
+        .iter()
+        .rev()
+        .find_map(|d| d.oura.get("vo2max").map(|v| (d.day, *v)));
+    let fitness = json!({
+        "vo2max": vo2.map(|v| v.1),
+        "method": if vo2.is_some() { "oura" } else { "none" },
+        "anchor": vo2.map(|(day, v)| json!({ "vo2": v, "ymd": ymd_of(day), "manual": false })),
+        "rhr_now": rhr_now,
+        "age": age,
+        "female": female,
+    });
+
+    // bedtime window: when your best-scoring nights started (last 30)
+    let bedtime = {
+        let recent: Vec<&Day> = history
+            .iter()
+            .rev()
+            .filter(|d| d.oura.contains_key("sleep") && d.bed_start_h.is_some())
+            .take(30)
+            .collect();
+        let med = median(recent.iter().filter_map(|d| d.oura.get("sleep").copied()).collect()).unwrap_or(0.0);
+        // bedtimes after midnight count as 24+ so the median doesn't wrap
+        let starts: Vec<f64> = recent
+            .iter()
+            .filter(|d| d.oura.get("sleep").copied().unwrap_or(0.0) >= med)
+            .filter_map(|d| d.bed_start_h.map(|h| if h < 12.0 { h + 24.0 } else { h }))
+            .collect();
+        match median(starts) {
+            Some(m) if recent.len() >= 7 => json!({
+                "available": true,
+                "window_start_h": (m - 0.25).rem_euclid(24.0),
+                "window_end_h": (m + 0.5).rem_euclid(24.0),
+                "nights": recent.len(),
+            }),
+            _ => json!({ "available": false }),
+        }
+    };
+
+    let latest_hr = hr.last().map(|&(t, bpm)| {
+        json!({ "latest": bpm.round(), "hm": hm(t, tz), "at_unix": t as i64, "date": ymd_of(local_day(t, tz)) })
+    });
+
+    // the ring as Oura reports it
+    let battery: Vec<(f64, f64)> = docs(journal_path, "ring_battery_level")
+        .iter()
+        .filter_map(|d| Some((unix_of(d["timestamp"].as_str()?, tz)?, f(&d["level"])?)))
+        .filter(|(t, _)| *t > now_unix - 14.0 * 86_400.0)
+        .collect();
+    let ring = docs(journal_path, "ring_configuration")
+        .into_iter()
+        .max_by_key(|d| d["set_up_at"].as_str().unwrap_or("").to_string())
+        .unwrap_or(Value::Null);
+    let status = journal::get_setting(journal_path, "oura_cloud")
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null);
+    let synced = f(&status["synced_unix"]);
+    let rests: Vec<Value> = docs(journal_path, "rest_mode_period");
+    let rest_open = rests
+        .iter()
+        .rev()
+        .find(|r| r["end_day"].is_null() && r["end_time"].is_null());
+    let local_rest = journal::rest_periods(journal_path).unwrap_or_default();
+    let stress_days = history
+        .iter()
+        .filter(|d| d.day > today - 14 && d.stressed_min.is_some())
+        .count();
+    let latest_target = history.iter().rev().find_map(|d| d.target_kcal);
+    let step_goal: f64 = journal::get_setting(journal_path, "step_goal")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8000.0);
+
+    json!({
+        "source": "oura_cloud",
+        "has_data": !days_json.is_empty(),
+        "generated_at": now_unix,
+        "tz_hours": tz,
+        "digest": null,
+        "device": {
+            "serial": null,
+            "firmware": ring["firmware_version"],
+            "hardware": ring["hardware_type"],
+            "color": ring["color"],
+            "design": ring["design"],
+            "size": ring["size"],
+            "battery_pct": battery.last().map(|b| b.1),
+            "battery_at_unix": battery.last().map(|b| b.0),
+            "battery_history": battery.iter().map(|(t, p)| json!([t, p])).collect::<Vec<_>>(),
+            "synced": synced,
+            "synced_hm": synced.map(|t| hm(t, tz)),
+            "fresh_hours": synced.map(|t| ((now_unix - t) / 3600.0 * 10.0).round() / 10.0),
+            "days_of_data": history.len(),
+            "measuring": null,
+            "streams": null,
+            "insights": null,
+            "total_events": null,
+        },
+        "account": {
+            "email": personal["email"],
+            "age": personal["age"],
+        },
+        "latest_hr": latest_hr,
+        "profile": {
+            "age": personal["age"],
+            "weight_kg": personal["weight"],
+            "height_m": personal["height"],
+            "sex": if female { "f" } else if personal["biological_sex"].is_string() { "m" } else { "" },
+        },
+        "goals": { "activity_kcal": latest_target, "steps": step_goal, "activity_kcal_auto": true },
+        "days": days_json,
+        "trends": trends,
+        "calendar": calendar,
+        "history": {
+            "imported_days": history.len(),
+            "through_ymd": history.last().map(|d| ymd_of(d.day)),
+        },
+        "calibration": { "active": false, "days": 0, "source": "oura" },
+        "sleep_debt": sleep_debt,
+        "symptoms": symptoms,
+        "fitness": fitness,
+        "resilience": resilience,
+        "bedtime": bedtime,
+        "stress_available": stress_days > 0,
+        "stress_baseline_days": stress_days,
+        "detected_activities": [],
+        "rest_mode": {
+            "active": rest_open.is_some() || local_rest.iter().any(|(_, e)| e.is_none()),
+            "since_unix": rest_open
+                .and_then(|r| r["start_time"].as_str().and_then(|s| unix_of(s, tz)))
+                .or_else(|| local_rest.iter().find(|(_, e)| e.is_none()).map(|(s, _)| *s as f64)),
+            "from_oura": rest_open.is_some(),
+        },
+        "clock_warnings": [],
+        "undated_nights": 0,
+    })
+}
+
+// ── demo account ─────────────────────────────────────────────────────────────
+
+/// A cell from an export CSV as a JSON value (nested JSON, number, or text).
+fn cell_value(s: &str) -> Option<Value> {
+    let t = s.trim();
+    if t.is_empty() || t == "null" || t == "None" {
+        return None;
+    }
+    if t.starts_with('{') || t.starts_with('[') {
+        return serde_json::from_str::<Value>(t)
+            .ok()
+            .or_else(|| {
+                serde_json::from_str::<Value>(
+                    &t.replace('\'', "\"")
+                        .replace("None", "null")
+                        .replace("True", "true")
+                        .replace("False", "false"),
+                )
+                .ok()
+            })
+            .or_else(|| Some(Value::String(t.to_string())));
+    }
+    if let Ok(n) = t.parse::<f64>() {
+        if n.is_finite() && !t.starts_with('+') && !(t.len() > 1 && t.starts_with('0') && !t.starts_with("0.")) {
+            return Some(json!(n));
+        }
+    }
+    Some(Value::String(t.to_string()))
+}
+
+fn collection_of_file(name: &str) -> Option<&'static str> {
+    let stem = history::norm(name.trim_end_matches(".csv"));
+    let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    Some(match stem {
+        "dailysleep" => "daily_sleep",
+        "dailyreadiness" => "daily_readiness",
+        "dailyactivity" => "daily_activity",
+        "sleepmodel" | "sleep" => "sleep",
+        "dailystress" => "daily_stress",
+        "dailyresilience" => "daily_resilience",
+        "dailyspo2" => "daily_spo2",
+        "vo2max" => "vo2_max",
+        "workout" | "workouts" => "workout",
+        _ => return None,
+    })
+}
+
+/// API-shaped pages (`(collection, body)`) from an export's CSVs.
+pub fn pages_from_export(path: &std::path::Path) -> Result<Vec<(String, String)>, String> {
+    let mut out = vec![];
+    for (name, rows) in history::export_groups(path)? {
+        let Some(col) = collection_of_file(&name) else { continue };
+        let data: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                Value::Object(
+                    r.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), cell_value(v)?)))
+                        .collect(),
+                )
+            })
+            .collect();
+        out.push((col.to_string(), json!({ "data": data, "next_token": null }).to_string()));
+    }
+    Ok(out)
+}
+
+/// Fill `journal_path` with a synthetic Oura account: `days` of history ending
+/// today, plus two weeks of 5-minute heart rate, a profile and a ring.
+pub fn write_demo(journal_path: &str, days: u32, tz: f64, now_unix: f64) -> Result<Value, String> {
+    clear(journal_path)?;
+    let today = local_day(now_unix, tz);
+    // next to the journal: Android apps can't write the system temp dir
+    let dir = std::path::Path::new(journal_path)
+        .parent()
+        .map(|p| p.join(".demo-export"))
+        .unwrap_or_else(|| std::env::temp_dir().join("oura-cloud-demo"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let zip = dir.join("demo.zip");
+    crate::synth::write_export(&zip.to_string_lossy(), days, today, tz, 0x5eed_0a2a).map_err(|e| e.to_string())?;
+    for (col, body) in pages_from_export(&zip)? {
+        store(journal_path, &col, &body, tz)?;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    rebuild(journal_path, tz, now_unix)?;
+
+    // heart rate: two weeks of 5-minute samples shaped by each night's lows
+    let history = history::load_history(journal_path);
+    let mut seed: u64 = 0x0a2a_5eed;
+    let mut noise = move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+    };
+    let mut hr = vec![];
+    for day in today - 13..=today {
+        let low = history
+            .iter()
+            .find(|d| d.day == day)
+            .and_then(|d| d.lowest_hr)
+            .unwrap_or(54.0);
+        let start = (day * 86_400) as f64 - tz * 3600.0;
+        let mut t = start;
+        while t < (start + 86_400.0).min(now_unix) {
+            let h = (t - start) / 3600.0;
+            let (bpm, src) = if !(6.75..23.0).contains(&h) {
+                (low + 4.0 + 3.0 * noise(), "rest")
+            } else {
+                let walk = if noise() > 0.42 { 25.0 } else { 0.0 };
+                (
+                    66.0 + 8.0 * (std::f64::consts::PI * (h - 7.0) / 16.0).sin() + 6.0 * noise() + walk,
+                    "awake",
+                )
+            };
+            hr.push(json!({ "bpm": bpm.round(), "source": src, "timestamp": format!("{}+00:00", iso_utc(t)) }));
+            t += 300.0;
+        }
+    }
+    store(journal_path, "heartrate", &json!({ "data": hr }).to_string(), tz)?;
+    let battery: Vec<Value> = (0..14 * 6)
+        .map(|i| {
+            let t = now_unix - (14 * 6 - i) as f64 * 4.0 * 3600.0;
+            let level = 100.0 - ((i % 30) as f64 * 3.1);
+            json!({ "level": level.round(), "charging": false, "timestamp": format!("{}+00:00", iso_utc(t)) })
+        })
+        .collect();
+    store(
+        journal_path,
+        "ring_battery_level",
+        &json!({ "data": battery }).to_string(),
+        tz,
+    )?;
+    store(
+        journal_path,
+        "personal_info",
+        &json!({ "id": "demo", "age": 34, "weight": 78.0, "height": 1.8, "biological_sex": "male", "email": "demo@example.com" }).to_string(),
+        tz,
+    )?;
+    store(
+        journal_path,
+        "ring_configuration",
+        &json!({ "data": [{ "id": "demo-ring", "color": "silver", "design": "heritage", "firmware_version": "demo", "hardware_type": null, "set_up_at": "2026-11-20T12:00:00+00:00", "size": 9 }] }).to_string(),
+        tz,
+    )?;
+    rebuild(journal_path, tz, now_unix)
+}
+
+fn iso_utc(unix: f64) -> String {
+    let day = (unix / 86_400.0).floor() as i64;
+    let sod = (unix as i64).rem_euclid(86_400);
+    format!(
+        "{}T{:02}:{:02}:{:02}",
+        ymd_of(day),
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("journal.db").to_string_lossy().to_string();
+        (dir, p)
+    }
+
+    #[test]
+    fn civil_round_trip() {
+        for ymd in ["1970-01-01", "2024-02-29", "2026-12-08", "2000-03-01"] {
+            assert_eq!(ymd_of(day_number(ymd).unwrap()), ymd);
+        }
+    }
+
+    #[test]
+    fn stores_pages_upserts_and_builds_the_view() {
+        let (_d, j) = tmp();
+        let tz = -6.0;
+        let page = json!({ "data": [
+            { "id": "a", "day": "2026-12-06", "score": 81, "timestamp": "2026-12-06T00:00:00-06:00",
+              "contributors": { "deep_sleep": 70, "efficiency": 90, "latency": 80, "rem_sleep": 75, "restfulness": 70, "timing": 85, "total_sleep": 80 } },
+            { "id": "b", "day": "2026-12-07", "score": 77, "timestamp": "2026-12-07T00:00:00-06:00",
+              "contributors": { "deep_sleep": 60, "efficiency": 88, "latency": 70, "rem_sleep": 72, "restfulness": 66, "timing": 80, "total_sleep": 74 } }
+        ], "next_token": null });
+        assert_eq!(store(&j, "daily_sleep", &page.to_string(), tz).unwrap(), 2);
+        // Oura revises a score: the same id is replaced, not duplicated
+        let fix = json!({ "data": [ { "id": "b", "day": "2026-12-07", "score": 79, "contributors": { "total_sleep": 74 } } ] });
+        assert_eq!(store(&j, "daily_sleep", &fix.to_string(), tz).unwrap(), 1);
+        let ready = json!({ "data": [
+            { "id": "r1", "day": "2026-12-07", "score": 84, "temperature_deviation": -0.12,
+              "contributors": { "activity_balance": 80, "body_temperature": 98, "hrv_balance": 77, "previous_day_activity": 85,
+                                "previous_night": 79, "recovery_index": 90, "resting_heart_rate": 88, "sleep_balance": 82 } }
+        ] });
+        store(&j, "daily_readiness", &ready.to_string(), tz).unwrap();
+        let act = json!({ "data": [
+            { "id": "x1", "day": "2026-12-07", "score": 90, "steps": 9123, "active_calories": 420, "total_calories": 2510,
+              "target_calories": 450, "sedentary_time": 25200, "medium_activity_time": 2400, "high_activity_time": 600,
+              "low_activity_time": 12000, "equivalent_walking_distance": 7100, "inactivity_alerts": 1,
+              "contributors": { "meet_daily_targets": 80, "move_every_hour": 95, "recovery_time": 100, "stay_active": 85, "training_frequency": 90, "training_volume": 88 } }
+        ] });
+        store(&j, "daily_activity", &act.to_string(), tz).unwrap();
+        let sleep = json!({ "data": [
+            { "id": "s1", "day": "2026-12-07", "type": "long_sleep",
+              "bedtime_start": "2026-12-06T22:41:00-06:00", "bedtime_end": "2026-12-07T06:35:00-06:00",
+              "time_in_bed": 28440, "total_sleep_duration": 25800, "deep_sleep_duration": 4800, "rem_sleep_duration": 5700,
+              "light_sleep_duration": 15300, "awake_time": 2640, "efficiency": 91, "latency": 600,
+              "lowest_heart_rate": 52, "average_hrv": 48, "average_breath": 14.6,
+              "readiness": { "temperature_deviation": -0.12 } }
+        ] });
+        store(&j, "sleep", &sleep.to_string(), tz).unwrap();
+        let resil = json!({ "data": [ { "id": "z", "day": "2026-12-07", "level": "solid",
+            "contributors": { "sleep_recovery": 72.5, "daytime_recovery": 41.0, "stress": 60.2 } } ] });
+        store(&j, "daily_resilience", &resil.to_string(), tz).unwrap();
+        let vo2 = json!({ "data": [ { "id": "v", "day": "2026-12-01", "timestamp": "2026-12-01T00:00:00", "vo2_max": 44.0 } ] });
+        store(&j, "vO2_max", &vo2.to_string(), tz).unwrap();
+        let hr = json!({ "data": [
+            { "bpm": 61, "source": "awake", "timestamp": "2026-12-07T15:00:00+00:00" },
+            { "bpm": 75, "source": "awake", "timestamp": "2026-12-07T15:05:00+00:00" },
+            { "bpm": 66, "source": "awake", "timestamp": "2026-12-07T16:10:00+00:00" }
+        ] });
+        assert_eq!(store(&j, "heartrate", &hr.to_string(), tz).unwrap(), 3);
+        let person = json!({ "id": "p", "age": 33, "weight": 80.0, "height": 1.8, "biological_sex": "male", "email": "x@example.com" });
+        store(&j, "personal_info", &person.to_string(), tz).unwrap();
+        let batt = json!({ "data": [ { "level": 64, "charging": false, "timestamp": "2026-12-07T21:00:00+00:00" } ] });
+        store(&j, "ring_battery_level", &batt.to_string(), tz).unwrap();
+
+        // noon on 2026-12-07 local
+        let now = (day_number("2026-12-07").unwrap() * 86_400) as f64 + 18.0 * 3600.0;
+        let st = rebuild(&j, tz, now).unwrap();
+        assert_eq!(st["days"], 3, "{st}");
+        let v = view_json(&j, tz, now, 30);
+        assert_eq!(v["source"], "oura_cloud");
+        let d0 = &v["days"][0];
+        assert_eq!(d0["ymd"], "2026-12-07", "{v}");
+        assert_eq!(d0["is_today"], true);
+        assert_eq!(d0["sleep"]["score"], 79.0, "revised score wins");
+        assert_eq!(d0["readiness"]["score"], 84.0);
+        assert_eq!(d0["activity"]["steps"], 9123.0);
+        assert_eq!(d0["activity"]["distance_m"], 7100.0);
+        assert_eq!(d0["activity"]["partial"], true);
+        assert_eq!(d0["sleep"]["lowest_hr"], 52.0);
+        let hours = d0["heart_hours"].as_array().unwrap();
+        assert_eq!(hours.len(), 2, "{hours:?}");
+        assert_eq!(hours[0]["hour"], 9);
+        assert_eq!(hours[0]["high"], 75.0);
+        assert_eq!(v["latest_hr"]["latest"], 66.0);
+        assert_eq!(v["latest_hr"]["hm"], "10:10");
+        assert_eq!(v["resilience"]["level"], "Solid");
+        assert_eq!(v["resilience"]["stress_load"], 60.0);
+        assert_eq!(v["fitness"]["vo2max"], 44.0);
+        assert_eq!(v["device"]["battery_pct"], 64.0);
+        assert_eq!(v["profile"]["sex"], "m");
+        assert_eq!(v["calendar"].as_array().unwrap().len(), 3);
+        assert_eq!(v["trends"]["sleep"].as_array().unwrap().len(), 2);
+
+        let one = day_json(&j, "2026-12-06", tz, now);
+        assert_eq!(one["sleep"]["score"], 81.0);
+        assert_eq!(one["is_today"], false);
+        assert_eq!(day_json(&j, "2026-11-01", tz, now)["empty"], true);
+
+        // a re-fetched window forgets what Oura deleted
+        forget_window(&j, "daily_sleep", "2026-12-07").unwrap();
+        rebuild(&j, tz, now).unwrap();
+        assert!(view_json(&j, tz, now, 30)["days"][0]["sleep"]["score"].is_null());
+
+        clear(&j).unwrap();
+        assert_eq!(view_json(&j, tz, now, 30)["has_data"], false);
+        assert!(status(&j)["collections"]
+            .as_object()
+            .unwrap()
+            .get("daily_sleep")
+            .is_none());
+    }
+
+    #[test]
+    fn synthetic_year_round_trips_through_the_api_shape() {
+        // the demo export's CSVs are API-v2 shaped; feed them as API pages
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("x.zip");
+        let today = day_number("2026-12-08").unwrap();
+        crate::synth::write_export(&zip.to_string_lossy(), 60, today - 1, -6.0, 7).unwrap();
+        let (_d, j) = tmp();
+        for (name, body) in pages_from_export(&zip).unwrap() {
+            store(&j, &name, &body, -6.0).unwrap();
+        }
+        let now = (today * 86_400) as f64 + 18.0 * 3600.0;
+        let st = rebuild(&j, -6.0, now).unwrap();
+        assert!(st["days"].as_u64().unwrap() >= 59, "{st}");
+        assert!(st["nights"].as_u64().unwrap() >= 50, "{st}");
+        let v = view_json(&j, -6.0, now, 120);
+        let d = &v["days"][0];
+        assert!(
+            d["sleep"]["stages_5min"].as_array().is_some_and(|a| a.len() > 50),
+            "{d}"
+        );
+        assert!(d["readiness"]["contributors"].as_array().is_some_and(|a| !a.is_empty()));
+        assert_eq!(
+            v["calendar"].as_array().unwrap().len(),
+            st["days"].as_u64().unwrap() as usize
+        );
+    }
+
+    #[test]
+    fn demo_account_has_everything_the_screens_need() {
+        let (_d, j) = tmp();
+        let now = (day_number("2026-12-08").unwrap() * 86_400) as f64 + 20.0 * 3600.0;
+        let st = write_demo(&j, 120, -6.0, now).unwrap();
+        assert!(st["days"].as_u64().unwrap() >= 119, "{st}");
+        let v = view_json(&j, -6.0, now, 120);
+        assert_eq!(v["days"][0]["ymd"], "2026-12-08");
+        assert!(v["days"][0]["heart_hours"].as_array().is_some_and(|a| a.len() >= 10));
+        assert!(v["latest_hr"]["latest"].as_f64().is_some());
+        assert!(v["device"]["battery_pct"].as_f64().is_some());
+        assert_eq!(v["resilience"]["available"], true, "{}", v["resilience"]);
+        assert!(v["fitness"]["vo2max"].as_f64().is_some());
+        assert_eq!(v["sleep_debt"]["valid"], true);
+        assert!(
+            v["symptoms"]["available"].as_bool().unwrap_or(false),
+            "{}",
+            v["symptoms"]
+        );
+        assert_eq!(v["bedtime"]["available"], true);
+        assert!(v["days"][1]["activity"]["met_15min"]
+            .as_array()
+            .is_some_and(|a| a.len() == 96));
+    }
+}

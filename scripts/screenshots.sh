@@ -112,6 +112,34 @@ scroll_down; shoot 05-calibration-2 2
 scroll_down; shoot 05-calibration-3 2
 scroll_down; shoot 05-calibration-4 2
 
+# "Use with the Oura app": the welcome's two modes, the account setup, then the whole
+# app on a synthetic Oura account (demo mode of the account mode)
+launch --es onboarding 1
+shoot 07-welcome-modes 4
+tap_text "Use with the Oura app"
+shoot 07-account-setup 3
+scroll_down; shoot 07-account-setup-2 2
+scroll_down; shoot 07-account-setup-3 2
+
+launch --es source cloud --es demo 1
+shoot 08-cloud-today 18
+scroll_down; shoot 08-cloud-today-2 2
+scroll_down; shoot 08-cloud-today-3 2
+scroll_down; shoot 08-cloud-today-4 2
+for tab in sleep activity health ring; do
+  launch --es source cloud --es demo 1 --es tab "$tab"
+  shoot "08-cloud-$tab" 6
+  scroll_down; shoot "08-cloud-$tab-2" 2
+  scroll_down; shoot "08-cloud-$tab-3" 2
+done
+for screen in heart readiness stress resilience workout account calendar; do
+  launch --es source cloud --es demo 1 --es screen "$screen"
+  shoot "09-cloud-$screen" 6
+  scroll_down; shoot "09-cloud-$screen-2" 2
+done
+launch --es source cloud --es demo 1 --ei daysago 200
+shoot 09-cloud-old-day 10
+
 # crashes / errors from this app
 adb logcat -d -v time > "$OUT/logcat-full.txt" || true
 grep -E "AndroidRuntime|FATAL|Ring/|$PKG|jna|UnsatisfiedLink|uniffi" "$OUT/logcat-full.txt" > "$OUT/logcat.txt" || true

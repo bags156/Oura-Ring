@@ -2,6 +2,8 @@
 
 The ring is the same, so anything the ring measures itself is the same data Oura used. Accuracy questions are about what's computed afterwards: scores, steps, stress and VO₂ max. For each metric below: what Oura does (from its own documentation), what this app does, and what's left.
 
+**Using the app with the Oura app (Oura account mode)?** Then none of this applies: every score, contributor, sleep stage, stress and resilience level and VO₂ max is read from your Oura account through the Oura API and shown unchanged. This page is about direct ring mode, where the app computes those itself.
+
 **Calibration** means importing your Oura data export (Ring → *Oura history & calibration*). Each day in the export pairs Oura's raw metrics with Oura's own sub-scores and scores. From those pairs the app learns your curves, and it reports each fit's error on days held out of that fit.
 
 ## Measured by the ring: same data as Oura

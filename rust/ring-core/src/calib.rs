@@ -130,6 +130,9 @@ pub struct Day {
     /// imported only: Σ over the day's minutes of the MET hat-basis (see [`met_basis_add`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub met_basis: Option<Vec<f64>>,
+    /// imported only: 15-minute average MET by clock time (96 slots)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met_15: Vec<Option<f64>>,
     /// imported only: Σ max(MET − 1, 0) / 60 over the day (kcal per kg of body mass).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kcal_per_kg: Option<f64>,

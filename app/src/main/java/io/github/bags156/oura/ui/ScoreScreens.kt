@@ -24,6 +24,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.bags156.oura.data.AppView
+import io.github.bags156.oura.data.str
+import io.github.bags156.oura.data.Repository
 import io.github.bags156.oura.data.bool
 import io.github.bags156.oura.data.num
 import io.github.bags156.oura.data.objects
@@ -137,7 +139,7 @@ fun SleepScreen(nav: Nav, view: AppView?) {
                         when (s.stagingSource) {
                             "ring" -> "Stages from the ring's own sleep analysis."
                             "personal" -> "Stages from your personal model, trained on Oura's staging of your nights."
-                            "oura" -> "Oura's own stages, from your imported history."
+                            "oura" -> if (Repository.prefs.cloud) "Oura's own sleep stages." else "Oura's own stages, from your imported history."
                             else -> "Stages estimated from heart rate, HRV and movement."
                         },
                     )
@@ -227,7 +229,10 @@ fun SleepScreen(nav: Nav, view: AppView?) {
                         Text(Fmt.dur(debt.num("debt_min")), style = MaterialTheme.typography.headlineSmall, color = Palette.Sleep)
                         Text("  over the last two weeks", color = Palette.TextDim, modifier = Modifier.padding(bottom = 4.dp))
                     }
-                    Note("Your sleep need: ${Fmt.one(debt.num("need_h"), " h")} a night, learned from your own sleep.")
+                    Note(
+                        if (debt.str("need_source") == "age") "Measured against ${Fmt.one(debt.num("need_h"), " h")} a night, the usual need for your age."
+                        else "Your sleep need: ${Fmt.one(debt.num("need_h"), " h")} a night, learned from your own sleep.",
+                    )
                     val days = debt.arr("days").objects().takeLast(14)
                     if (days.size > 1) {
                         LineChart(days.mapIndexed { i, d -> i.toDouble() to (d.num("total_sleep_min") ?: 0.0) / 60.0 }, Palette.Sleep, height = 80.dp, baseline = debt.num("need_h"))

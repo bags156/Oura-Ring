@@ -15,6 +15,7 @@
 uniffi::setup_scaffolding!();
 
 pub mod calib;
+pub mod cloud;
 pub mod demo;
 pub mod ext;
 pub mod history;
@@ -148,6 +149,58 @@ pub fn write_demo_export(zip_path: String, days: u32, end_days_ago: u32, tz_hour
     let today = ((now_unix_f() + tz_hours * 3600.0) / 86_400.0).floor() as i64;
     synth::write_export(&zip_path, days, today - end_days_ago as i64, tz_hours, 0x5eed_0a2a)
         .map_err(|e| SyncError::Failed(e.to_string()))
+}
+
+// ── your Oura account (Oura API v2) ──────────────────────────────────────────
+
+/// Store one page of an Oura API v2 response for `collection` (`daily_sleep`,
+/// `sleep`, `heartrate`, `personal_info`, …). Returns the number of documents.
+#[uniffi::export]
+pub fn cloud_store(journal_path: String, collection: String, body: String, tz_hours: f64) -> Result<u32, SyncError> {
+    cloud::store(&journal_path, &collection, &body, tz_hours).map(|n| n as u32).map_err(SyncError::Failed)
+}
+
+/// Before re-fetching `collection` from `from_ymd` on: forget what's stored there,
+/// so records deleted in Oura disappear here too.
+#[uniffi::export]
+pub fn cloud_forget_window(journal_path: String, collection: String, from_ymd: String) -> Result<(), SyncError> {
+    cloud::forget_window(&journal_path, &collection, &from_ymd).map_err(SyncError::Failed)
+}
+
+/// Re-derive days, nights and workouts after a fetch. Returns a status JSON.
+#[uniffi::export]
+pub fn cloud_rebuild(journal_path: String, tz_hours: f64) -> Result<String, SyncError> {
+    cloud::rebuild(&journal_path, tz_hours, now_unix_f()).map(|v| v.to_string()).map_err(SyncError::Failed)
+}
+
+/// The app view built from your Oura account's data (same schema as `app_view_json`).
+#[uniffi::export]
+pub fn cloud_view_json(journal_path: String, tz_hours: f64, max_days: u32) -> String {
+    cloud::view_json(&journal_path, tz_hours, now_unix_f(), max_days as usize).to_string()
+}
+
+/// One date from your Oura account (same schema as `day_detail_json`).
+#[uniffi::export]
+pub fn cloud_day_json(journal_path: String, ymd: String, tz_hours: f64) -> String {
+    cloud::day_json(&journal_path, &ymd, tz_hours, now_unix_f()).to_string()
+}
+
+/// What's stored from your Oura account.
+#[uniffi::export]
+pub fn cloud_status(journal_path: String) -> String {
+    cloud::status(&journal_path).to_string()
+}
+
+/// Forget everything fetched from Oura.
+#[uniffi::export]
+pub fn cloud_clear(journal_path: String) -> Result<(), SyncError> {
+    cloud::clear(&journal_path).map_err(SyncError::Failed)
+}
+
+/// Fill `journal_path` with a synthetic Oura account (demo mode).
+#[uniffi::export]
+pub fn cloud_write_demo(journal_path: String, days: u32, tz_hours: f64) -> Result<String, SyncError> {
+    cloud::write_demo(&journal_path, days, tz_hours, now_unix_f()).map(|v| v.to_string()).map_err(SyncError::Failed)
 }
 
 // ── journal ──────────────────────────────────────────────────────────────────
