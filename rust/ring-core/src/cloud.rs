@@ -711,7 +711,7 @@ fn collection_of_file(name: &str) -> Option<&'static str> {
         "sleepmodel" | "sleep" => "sleep",
         "dailystress" => "daily_stress",
         "dailyresilience" => "daily_resilience",
-        "dailyspo2" => "daily_spo2",
+        "dailyspo" | "dailyspo2" => "daily_spo2",
         "vo2max" => "vo2_max",
         "workout" | "workouts" => "workout",
         _ => return None,
@@ -791,6 +791,20 @@ pub fn write_demo(journal_path: &str, days: u32, tz: f64, now_unix: f64) -> Resu
         }
     }
     store(journal_path, "heartrate", &json!({ "data": hr }).to_string(), tz)?;
+    let spo2: Vec<Value> = history
+        .iter()
+        .filter(|d| d.total_sleep_min.is_some())
+        .map(|d| {
+            let avg = (96.4 + 1.2 * noise()).min(99.0);
+            json!({
+                "id": format!("spo2-{}", d.day),
+                "day": ymd_of(d.day),
+                "spo2_percentage": { "average": (avg * 10.0).round() / 10.0 },
+                "breathing_disturbance_index": (4.0 + 6.0 * (noise() + 0.5)).round(),
+            })
+        })
+        .collect();
+    store(journal_path, "daily_spo2", &json!({ "data": spo2 }).to_string(), tz)?;
     let battery: Vec<Value> = (0..14 * 6)
         .map(|i| {
             let t = now_unix - (14 * 6 - i) as f64 * 4.0 * 3600.0;
@@ -999,5 +1013,7 @@ mod tests {
         assert!(v["days"][1]["activity"]["met_15min"]
             .as_array()
             .is_some_and(|a| a.len() == 96));
+        assert!(v["days"][1]["sleep"]["spo2"].as_f64().is_some_and(|x| x > 90.0), "{}", v["days"][1]["sleep"]);
+        assert!(!v["trends"]["spo2"].as_array().unwrap().is_empty());
     }
 }

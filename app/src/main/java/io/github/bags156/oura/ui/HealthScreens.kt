@@ -214,7 +214,10 @@ fun ResilienceScreen(nav: Nav, view: AppView?) {
             }
         }
         item {
-            Note("This is the app's own estimate built from your ring's heart rate, HRV and movement — Oura's resilience model isn't public.")
+            Note(
+                if (r.str("source") == "oura") "Oura's own resilience level and contributors, from your account."
+                else "This is the app's own estimate built from your ring's heart rate, HRV and movement — Oura's resilience model isn't public.",
+            )
         }
     }
 }
@@ -236,10 +239,14 @@ fun StressScreen(nav: Nav, view: AppView?) {
         }
         item {
             Text(st.summary, style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(vertical = 8.dp))
-            Card {
-                StressStrip(st.timeline)
-                Spacer(Modifier.height(10.dp))
-                StressLegend()
+            if (st.timeline.any { it != null }) {
+                Card {
+                    StressStrip(st.timeline)
+                    Spacer(Modifier.height(10.dp))
+                    StressLegend()
+                }
+            } else {
+                Note("Oura's daily summary: time spent stressed and restored. Oura doesn't share the minute-by-minute timeline.")
             }
         }
         item {

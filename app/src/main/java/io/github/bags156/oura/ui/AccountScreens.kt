@@ -355,7 +355,7 @@ fun CloudRingScreen(nav: Nav, view: AppView?) {
                 SectionTitle("Ring details")
                 Card {
                     KeyValue("Firmware", fw)
-                    KeyValue("Days of data", Fmt.one(device.num("days_of_data")))
+                    KeyValue("Days of data", Fmt.steps(device.num("days_of_data")))
                 }
             }
         }

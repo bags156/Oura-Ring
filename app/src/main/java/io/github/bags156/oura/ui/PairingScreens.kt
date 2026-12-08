@@ -120,7 +120,7 @@ private fun WelcomeChoices(loadingDemo: Boolean, onCloud: () -> Unit, onPair: ()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Use with the Oura app", style = MaterialTheme.typography.titleMedium)
-                    Note("Recommended. The Oura app keeps the ring; this app shows your Oura scores. Needs an Oura Membership.")
+                    Note("The Oura app keeps the ring; this app shows your Oura scores. Needs an Oura Membership.")
                 }
                 Pill("Recommended", Palette.Readiness)
             }

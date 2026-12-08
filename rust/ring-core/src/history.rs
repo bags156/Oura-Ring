@@ -259,7 +259,8 @@ fn kind_of(name: &str, header_keys: &[String]) -> Option<Kind> {
         Kind::DailyStress
     } else if stem.starts_with("dailyresilience") {
         Kind::DailyResilience
-    } else if stem.starts_with("dailyspo2") {
+    } else if stem.starts_with("dailyspo") {
+        // (the trailing "2" of "spo2" went with the digit trim above)
         Kind::DailySpo2
     } else if stem.starts_with("vo2max") {
         Kind::Vo2Max

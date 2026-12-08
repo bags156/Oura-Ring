@@ -260,12 +260,12 @@ fun TodayScreen(nav: Nav, view: AppView?) {
                 val latest = view.latestHr
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        if (nav.dayIndex == 0) Fmt.int(latest.num("latest")) else Fmt.int(day.sleep?.lowestHr),
+                        if (nav.dayIndex == 0 && nav.archive == null) Fmt.int(latest.num("latest")) else Fmt.int(day.sleep?.lowestHr),
                         style = MaterialTheme.typography.headlineMedium,
                         color = Palette.Heart,
                     )
                     Text(
-                        if (nav.dayIndex == 0) " bpm · latest${latest?.optString("hm")?.let { " at $it" } ?: ""}" else " bpm lowest overnight",
+                        if (nav.dayIndex == 0 && nav.archive == null) " bpm · latest${latest?.optString("hm")?.let { " at $it" } ?: ""}" else " bpm lowest overnight",
                         color = Palette.TextDim,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.weight(1f),
@@ -285,9 +285,11 @@ fun TodayScreen(nav: Nav, view: AppView?) {
                         Text(st.summary, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         Text("${Fmt.dur(st.stressed)} stressed · ${Fmt.dur(st.restored)} restored", style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
                     }
-                    StressStrip(st.timeline, Modifier.padding(top = 10.dp))
-                    Spacer(Modifier.height(8.dp))
-                    StressLegend()
+                    if (st.timeline.any { it != null }) {
+                        StressStrip(st.timeline, Modifier.padding(top = 10.dp))
+                        Spacer(Modifier.height(8.dp))
+                        StressLegend()
+                    }
                 }
             }
         }
