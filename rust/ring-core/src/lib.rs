@@ -20,6 +20,7 @@ pub mod demo;
 pub mod detect;
 pub mod breathing;
 pub mod radar;
+pub mod labs;
 pub mod ext;
 pub mod history;
 pub mod staging;
@@ -71,7 +72,47 @@ fn with_health(mut v: Value, measures_path: &str, tz: f64, now: f64) -> Value {
     let (est, anch) = (meta["estimated"].as_bool().unwrap_or(false), meta["anchored"].as_bool().unwrap_or(false));
     v["health_radar"] = radar::build(&v["trends"], &v["symptoms"], &bp, today, now, est, anch);
     v["blood_pressure"] = Value::Array(bp.iter().rev().take(30).map(|m| m.to_json()).collect());
+    v["labs"] = labs::labs(&journal::measures(measures_path, "lab:", 0));
+    // meals from the days' tags, for the glucose rise after each
+    let meals: Vec<(f64, String)> = v["days"]
+        .as_array()
+        .map(|days| {
+            days.iter()
+                .flat_map(|d| d["tags"].as_array().cloned().unwrap_or_default())
+                .filter_map(|t| {
+                    let label = t["tag"].as_str()?.to_string();
+                    label.to_lowercase().contains("meal").then_some((t["unix"].as_f64()?, label))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let glucose = journal::measures(measures_path, "glucose", now as i64 - 15 * 86_400);
+    v["glucose"] = labs::glucose(&glucose, &meals, tz, now);
     v
+}
+
+/// Store glucose readings from Health Connect: `[[unix, mg_dl], …]`. Returns rows written.
+#[uniffi::export]
+pub fn journal_import_glucose(measures_path: String, readings_json: String) -> Result<u32, SyncError> {
+    let v: Value = serde_json::from_str(&readings_json).map_err(|e| SyncError::Failed(e.to_string()))?;
+    let rows: Vec<journal::Measure> = v
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| Some((r[0].as_i64()?, r[1].as_f64()?)))
+                .filter(|(_, g)| (20.0..=600.0).contains(g))
+                .map(|(unix, value)| journal::Measure {
+                    unix,
+                    kind: "glucose".into(),
+                    value,
+                    unit: "mg/dL".into(),
+                    source: "health_connect".into(),
+                    ..Default::default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    journal::add_measures(&measures_path, &rows).map(|n| n as u32).map_err(sql_err)
 }
 
 /// Save a measurement: `kind` is `bp` (value = systolic, value2 = diastolic),
@@ -411,6 +452,16 @@ mod tests {
         let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), journal.clone(), -6.0, 60)).unwrap();
         assert_eq!(v["health_radar"]["heart"]["bp"]["category"], "elevated", "{}", v["health_radar"]["heart"]);
         assert_eq!(v["blood_pressure"].as_array().unwrap().len(), 3);
+        // labs and glucose
+        journal_add_measure(journal.clone(), now - 5 * 86_400, "lab:ldl".into(), 131.0, None, "mg/dL".into(), String::new()).unwrap();
+        let readings: Vec<Value> = (0..300).map(|i| json!([now - i * 300, 95.0 + (i % 12) as f64])).collect();
+        assert_eq!(journal_import_glucose(journal.clone(), Value::Array(readings.clone()).to_string()).unwrap(), 300);
+        // importing again replaces rather than duplicates
+        journal_import_glucose(journal.clone(), Value::Array(readings).to_string()).unwrap();
+        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), journal.clone(), -6.0, 60)).unwrap();
+        assert_eq!(v["labs"]["markers"][0]["status"], "high", "{}", v["labs"]);
+        assert_eq!(v["glucose"]["readings"], 300, "{}", v["glucose"]);
+        assert_eq!(v["glucose"]["tir"], 100.0);
         // yesterday's wake date has all three scores
         let with_all = days
             .iter()

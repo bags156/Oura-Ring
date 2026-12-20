@@ -50,6 +50,9 @@ sealed interface Screen {
     data object Resilience : Screen
     data object Symptoms : Screen
     data object HealthRadar : Screen
+    data object Labs : Screen
+    data class LabMarker(val key: String) : Screen
+    data object Glucose : Screen
     data object Profile : Screen
     data object Goals : Screen
     data object Data : Screen
@@ -196,6 +199,9 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
             Screen.Resilience -> ResilienceScreen(nav, view)
             Screen.Symptoms -> SymptomsScreen(nav, view)
             Screen.HealthRadar -> HealthRadarScreen(nav, view)
+            Screen.Labs -> LabsScreen(nav, view)
+            is Screen.LabMarker -> LabMarkerScreen(nav, view, top.key)
+            Screen.Glucose -> GlucoseScreen(nav, view)
             Screen.Profile -> ProfileScreen(nav)
             Screen.Goals -> GoalsScreen(nav, view)
             Screen.Data -> DataScreen(nav)

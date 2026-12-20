@@ -90,6 +90,14 @@ class Prefs(context: Context) {
         get() = p.getBoolean("phone_steps", false)
         set(v) = p.edit().putBoolean("phone_steps", v).apply()
 
+    var glucose: Boolean
+        get() = p.getBoolean("glucose", false)
+        set(v) = p.edit().putBoolean("glucose", v).apply()
+
+    var lastGlucoseUnix: Long
+        get() = p.getLong("last_glucose_unix", 0L)
+        set(v) = p.edit().putLong("last_glucose_unix", v).apply()
+
     var lastPhoneStepsUnix: Long
         get() = p.getLong("last_phone_steps_unix", 0L)
         set(v) = p.edit().putLong("last_phone_steps_unix", v).apply()

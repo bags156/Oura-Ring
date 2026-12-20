@@ -74,6 +74,7 @@ fun HealthScreen(nav: Nav, view: AppView?) {
             return@LazyColumn
         }
         item { HealthRadarCard(nav, view) }
+        item { LabsAndGlucoseCards(nav, view) }
         // resilience
         item {
             val r = view.resilience
