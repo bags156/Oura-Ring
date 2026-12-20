@@ -141,11 +141,12 @@ pub fn heart(rhr: &[(i64, f64)], hrv: &[(i64, f64)], bp: &[Measure], today: i64,
     let rhr_base = window(rhr, today - 180, today - 30);
     let hrv_now = window(hrv, today - 30, today);
     let hrv_base = window(hrv, today - 180, today - 30);
+    // rounded as shown, so a value on the screen and its flag always agree
     let rhr_delta = (rhr_now.len() >= 10 && rhr_base.len() >= 14)
-        .then(|| median(&rhr_now).zip(median(&rhr_base)).map(|(a, b)| a - b))
+        .then(|| median(&rhr_now).zip(median(&rhr_base)).map(|(a, b)| r1(a - b)))
         .flatten();
     let hrv_pct = (hrv_now.len() >= 10 && hrv_base.len() >= 14)
-        .then(|| median(&hrv_now).zip(median(&hrv_base)).filter(|(_, b)| *b > 0.0).map(|(a, b)| (a / b - 1.0) * 100.0))
+        .then(|| median(&hrv_now).zip(median(&hrv_base)).filter(|(_, b)| *b > 0.0).map(|(a, b)| ((a / b - 1.0) * 100.0).round()))
         .flatten();
 
     let mut signals: Vec<String> = Vec::new();
@@ -218,9 +219,9 @@ pub fn heart(rhr: &[(i64, f64)], hrv: &[(i64, f64)], bp: &[Measure], today: i64,
     json!({
         "available": true,
         "status": status,
-        "rhr_delta": rhr_delta.map(r1),
+        "rhr_delta": rhr_delta,
         "rhr_now": median(&rhr_now).map(r1),
-        "hrv_pct": hrv_pct.map(f64::round),
+        "hrv_pct": hrv_pct,
         "hrv_now": median(&hrv_now).map(r1),
         "signals": signals,
         "summary": summary,
