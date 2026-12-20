@@ -62,6 +62,7 @@ sealed interface Screen {
     data object Calibration : Screen
     data object Calendar : Screen
     data object OuraAccount : Screen
+    data object Compare : Screen
     data class WorkoutDetail(val id: Long) : Screen
 }
 
@@ -204,6 +205,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
             Screen.Pair -> PairScreen(onDone = { nav.pop() }, onCancel = { nav.pop() })
             Screen.BackgroundSync -> BackgroundSyncScreen(nav)
             Screen.Calibration -> CalibrationScreen(nav, view)
+            Screen.Compare -> CompareScreen(nav)
             Screen.Calendar -> CalendarScreen(nav, view)
             Screen.OuraAccount -> OuraAccountScreen(nav, view)
             is Screen.WorkoutDetail -> WorkoutDetailScreen(nav, view, top.id)

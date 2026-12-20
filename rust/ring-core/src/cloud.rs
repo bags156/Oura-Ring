@@ -361,6 +361,158 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     Some(v[v.len() / 2])
 }
 
+// ── shadow mode: this app's own math on your Oura measurements ───────────────
+
+const COMPARED: [&str; 3] = ["readiness", "sleep", "activity"];
+
+/// A score the way direct ring mode works it out without an Oura import: Oura's published
+/// contributor curves and weights, from the night's and day's raw metrics.
+fn builtin_score(score: &str, f: &calib::Feats) -> Option<f64> {
+    let (mut num, mut den) = (0.0, 0.0);
+    for s in calib::specs_for(score) {
+        if let Some(v) = calib::default_sub(score, s.key, f) {
+            num += s.weight * v;
+            den += s.weight;
+        }
+    }
+    (den > 0.0).then(|| num / den)
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+/// Shadow mode: what this app would calculate if it talked to the ring itself (direct ring
+/// mode), run on the measurements in your Oura account and set next to Oura's own results.
+///
+/// Per day: readiness, sleep and activity from the built-in formulas, and steps from the
+/// built-in cadence curve on Oura's minute-by-minute METs. Summaries: how far apart they
+/// usually are, which contributors differ most, how close they get once tuned to your history
+/// (held out, as the calibration screen reports it), and the personal sleep-staging model's
+/// agreement with Oura's stages once there are enough nights to train and test it.
+pub fn compare_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize) -> Value {
+    let today = local_day(now_unix, tz);
+    let history = history::load_history(journal_path);
+    let personal = latest_doc(journal_path, "personal_info").unwrap_or(Value::Null);
+    let age = f(&personal["age"]).unwrap_or(40.0);
+    let weight_kg = f(&personal["weight"]).unwrap_or(75.0);
+    let need_h = history::sleep_need_h(age);
+    let feats = calib::engineer(&history, need_h);
+
+    let mut gaps: BTreeMap<&str, Vec<f64>> = BTreeMap::new(); // app − Oura, rounded scores
+    let mut sub_gaps: BTreeMap<String, (&str, &str, Vec<f64>)> = BTreeMap::new();
+    let mut step_errs: Vec<f64> = Vec::new();
+    let mut days = Vec::new();
+    for (d, fe) in history.iter().zip(feats.iter()).rev() {
+        if !d.imported || d.day > today {
+            continue;
+        }
+        let mut row = json!({ "day": ymd_of(d.day), "today": d.day == today });
+        let mut any = false;
+        for score in COMPARED {
+            let app = builtin_score(score, fe).map(f64::round);
+            let oura = d.oura.get(score).copied();
+            if app.is_some() || oura.is_some() {
+                any = true;
+            }
+            row[score] = json!({ "app": app, "oura": oura });
+            // today's activity is still filling in on both sides
+            if let (Some(a), Some(o)) = (app, oura) {
+                if !(score == "activity" && d.day == today) {
+                    gaps.entry(score).or_default().push(a - o);
+                }
+            }
+            for s in calib::specs_for(score) {
+                let full = format!("{score}.{}", s.key);
+                if let (Some(a), Some(o)) = (calib::default_sub(score, s.key, fe), d.oura.get(&full).copied()) {
+                    sub_gaps.entry(full).or_insert((score, s.label, Vec::new())).2.push((a - o).abs());
+                }
+            }
+        }
+        if let (Some(basis), Some(oura)) = (d.met_basis.as_ref(), d.steps) {
+            let app = calib::steps_from_basis(basis, &calib::DEFAULT_CADENCE).round();
+            row["steps"] = json!({ "app": app, "oura": oura.round() });
+            any = true;
+            if d.day != today && oura >= 500.0 {
+                step_errs.push((app - oura) / oura);
+            }
+        }
+        if any && days.len() < max_days {
+            days.push(row);
+        }
+    }
+
+    // after tuning to your history (cross-validated, so it isn't grading its own homework)
+    let cal = calib::fit(&history, weight_kg, need_h);
+    let scores: Vec<Value> = COMPARED
+        .iter()
+        .map(|score| {
+            let g = gaps.get(score).cloned().unwrap_or_default();
+            let n = g.len();
+            let abs: Vec<f64> = g.iter().map(|x| x.abs()).collect();
+            let tuned = cal.end_to_end.get(*score);
+            json!({
+                "score": score,
+                "n": n,
+                "mean_gap": calib::mean(&abs).map(round1),
+                "bias": calib::mean(&g).map(round1),
+                "within5": (n > 0).then(|| round1(abs.iter().filter(|x| **x <= 5.0).count() as f64 / n as f64 * 100.0)),
+                "largest": abs.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x)))),
+                "tuned_mean_gap": tuned.map(|e| round1(e.mae)),
+                "tuned_within5": tuned.map(|e| round1(e.within5 * 100.0)),
+            })
+        })
+        .collect();
+    let mut contributors: Vec<(String, &str, &str, f64, usize)> = sub_gaps
+        .into_iter()
+        .filter(|(_, (_, _, v))| v.len() >= 3)
+        .filter_map(|(k, (score, label, v))| Some((k, score, label, calib::mean(&v)?, v.len())))
+        .collect();
+    contributors.sort_by(|a, b| b.3.total_cmp(&a.3));
+    let contributors: Vec<Value> = contributors
+        .iter()
+        .take(6)
+        .map(|(_, score, label, gap, n)| json!({ "score": score, "label": label, "mean_gap": round1(*gap), "n": n }))
+        .collect();
+    let steps = {
+        let mut abs: Vec<f64> = step_errs.iter().map(|x| x.abs() * 100.0).collect();
+        abs.sort_by(f64::total_cmp);
+        json!({
+            "n": abs.len(),
+            "median_gap_pct": (!abs.is_empty()).then(|| round1(abs[abs.len() / 2])),
+            "bias_pct": calib::mean(&step_errs).map(|b| round1(b * 100.0)),
+            "tuned_median_gap_pct": cal.steps.as_ref().map(|s| round1(s.mape)),
+        })
+    };
+    const STAGING_NIGHTS: usize = 20;
+    let nights = history::load_nights(journal_path);
+    let stages = if nights.len() >= STAGING_NIGHTS {
+        match crate::staging::train(&nights) {
+            Some(m) => json!({
+                "available": true, "nights": nights.len(),
+                "nights_test": m.metrics.nights_test,
+                "agreement": round1(m.metrics.accuracy * 100.0),
+                "baseline": round1(m.metrics.baseline_accuracy * 100.0),
+                "deep_gap_min": round1(m.metrics.deep_mae), "rem_gap_min": round1(m.metrics.rem_mae),
+                "light_gap_min": round1(m.metrics.light_mae), "awake_gap_min": round1(m.metrics.awake_mae),
+            }),
+            None => json!({ "available": false, "nights": nights.len(), "needed": STAGING_NIGHTS }),
+        }
+    } else {
+        json!({ "available": false, "nights": nights.len(), "needed": STAGING_NIGHTS })
+    };
+    json!({
+        "available": !days.is_empty(),
+        "days_compared": gaps.values().map(Vec::len).max().unwrap_or(0),
+        "tuning_needs": 10,
+        "scores": scores,
+        "contributors": contributors,
+        "steps": steps,
+        "stages": stages,
+        "days": days,
+    })
+}
+
 /// The whole app view from your Oura account, in the ring view's schema.
 pub fn view_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize) -> Value {
     let today = local_day(now_unix, tz);
@@ -988,6 +1140,32 @@ mod tests {
             v["calendar"].as_array().unwrap().len(),
             st["days"].as_u64().unwrap() as usize
         );
+    }
+
+    #[test]
+    fn shadow_mode_sets_the_apps_own_math_next_to_ouras() {
+        let (_d, j) = tmp();
+        let tz = -6.0;
+        let now = 1_797_800_000.0;
+        write_demo(&j, 40, tz, now).unwrap();
+        let v = compare_json(&j, tz, now, 30);
+        assert_eq!(v["available"], true, "{v}");
+        assert!(v["days"].as_array().unwrap().len() <= 30);
+        assert!(v["days_compared"].as_u64().unwrap() >= 20, "{v}");
+        for s in v["scores"].as_array().unwrap() {
+            assert!(s["n"].as_u64().unwrap() >= 20, "{s}");
+            let gap = s["mean_gap"].as_f64().unwrap();
+            assert!((0.0..=100.0).contains(&gap), "{s}");
+        }
+        // every compared day carries both sides where Oura scored it
+        let d = &v["days"][1];
+        assert!(d["sleep"]["app"].is_number() && d["sleep"]["oura"].is_number(), "{d}");
+        assert!(d["steps"]["app"].is_number(), "{d}");
+        // 40 nights: enough to train and test the staging model
+        assert!(v["stages"]["nights"].as_u64().unwrap() >= 20, "{}", v["stages"]);
+        // nothing stored: nothing to compare
+        let (_e, empty) = tmp();
+        assert_eq!(compare_json(&empty, tz, now, 30)["available"], false);
     }
 
     #[test]

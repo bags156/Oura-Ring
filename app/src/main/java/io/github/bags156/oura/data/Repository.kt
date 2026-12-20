@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import io.github.bags156.oura.core.appViewJson
 import io.github.bags156.oura.core.cloudDayJson
+import io.github.bags156.oura.core.cloudCompareJson
 import io.github.bags156.oura.core.cloudStatus
 import io.github.bags156.oura.core.cloudViewJson
 import io.github.bags156.oura.core.cloudWriteDemo
@@ -242,6 +243,11 @@ object Repository {
     }
 
     /** Last import + calibration report for the screen's current data (demo or real). */
+    /** Shadow mode: this app's own math on your Oura account's measurements, next to Oura's. */
+    suspend fun compareJson(): JSONObject = withContext(Dispatchers.IO) {
+        runCatching { JSONObject(cloudCompareJson(cloudJournalPath, tzHours(), 30u)) }.getOrDefault(JSONObject())
+    }
+
     fun historyStatus(): JSONObject = runCatching { JSONObject(ouraHistoryStatus(journalPath)) }.getOrDefault(JSONObject())
 
     suspend fun clearHistory() = withContext(Dispatchers.IO) {

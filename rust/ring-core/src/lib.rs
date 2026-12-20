@@ -185,6 +185,13 @@ pub fn cloud_day_json(journal_path: String, ymd: String, tz_hours: f64) -> Strin
     cloud::day_json(&journal_path, &ymd, tz_hours, now_unix_f()).to_string()
 }
 
+/// Shadow mode: this app's direct-ring-mode math on your Oura account's measurements,
+/// next to Oura's own scores, steps and stages.
+#[uniffi::export]
+pub fn cloud_compare_json(journal_path: String, tz_hours: f64, max_days: u32) -> String {
+    cloud::compare_json(&journal_path, tz_hours, now_unix_f(), max_days as usize).to_string()
+}
+
 /// What's stored from your Oura account.
 #[uniffi::export]
 pub fn cloud_status(journal_path: String) -> String {

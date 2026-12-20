@@ -368,6 +368,11 @@ fun CloudRingScreen(nav: Nav, view: AppView?) {
         }
         item { MenuRow(AppIcons.Refresh, "Background sync", if (prefs.backgroundSync) "Every ${prefs.syncIntervalMin} minutes" else "Off") { nav.push(Screen.BackgroundSync) } }
         if (signedIn) item {
+            MenuRow(AppIcons.Check, "This app vs Oura", "What this app would calculate without the Oura app, next to Oura's numbers") {
+                nav.push(Screen.Compare)
+            }
+        }
+        if (signedIn) item {
             MenuRow(AppIcons.Tag, "Share my data", "Your downloaded Oura scores and sleep as one file, to save or send") {
                 scope.launch {
                     val export = withContext(Dispatchers.IO) {
