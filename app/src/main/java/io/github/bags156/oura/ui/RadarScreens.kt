@@ -255,8 +255,14 @@ fun CardioAgeCard(nav: Nav, view: AppView) {
             }
             Note(cardioAgeCompare(c) ?: if (c.str("source") == "oura") "Oura's latest estimate from your history." else "From the shape of your pulse overnight.")
         } else {
-            Text("Building", style = MaterialTheme.typography.titleMedium)
-            Note(if (c.bool("recording")) "Needs 3 nights of pulse-shape readings." else "Turn on Pulse shape in the ring's measurement settings.")
+            Text(if (c.str("source") == "oura") "Not shared yet" else "Building", style = MaterialTheme.typography.titleMedium)
+            Note(
+                when {
+                    c.str("source") == "oura" -> "Oura hasn't shared a cardiovascular age for your account yet. It appears here after the next sync once Oura has one."
+                    c.bool("recording") -> "Needs 3 nights of pulse-shape readings."
+                    else -> "Turn on Pulse shape in the ring's measurement settings."
+                },
+            )
         }
     }
 }
