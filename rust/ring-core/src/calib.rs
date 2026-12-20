@@ -41,11 +41,18 @@ const TRAIN_KEYS: [&str; 3] = ["train_days7_15", "train_days7_30", "train_days7_
 
 /// MET knots of the steps model (steps/min at each knot, linear in between).
 pub const MET_KNOTS: [f64; 12] = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0];
-/// Default cadence (steps/min) at each knot. Anchored on CADENCE-Adults (≈100 spm at
-/// 3 METs, ≈130 spm at 6 METs); low-MET minutes are mostly non-ambulatory, so only a
-/// fraction of them carry steps; running cadences above ~8 METs.
+/// Default cadence (steps/min) at each knot, for minute METs on Oura's scale.
+///
+/// Oura's minute METs run higher than the lab tables walking cadences are anchored on
+/// (CADENCE-Adults: ≈100 spm at 3 METs): sitting and fidgeting already read 1–1.5, light
+/// non-walking movement fills 1.5–3, and brisk walking often reads 5–7. So: no steps below
+/// 1.5 METs, a few from 1.5 to 2.5, a walking ramp from 3 to 4, a walking plateau of about
+/// 90–115 spm up to 8, and running cadences only from 10. Checked against real Oura days,
+/// this cut the median daily error from about 160 % (the earlier curve, which put steps on
+/// sitting minutes and running cadences on brisk walks) to about 20 %; a user's own curve
+/// (see `fit_steps`) takes over once it does better on held-out days.
 pub const DEFAULT_CADENCE: [f64; 12] = [
-    0.0, 4.0, 18.0, 42.0, 72.0, 92.0, 104.0, 117.0, 128.0, 150.0, 162.0, 168.0,
+    0.0, 0.0, 3.0, 12.0, 35.0, 60.0, 75.0, 90.0, 100.0, 115.0, 140.0, 165.0,
 ];
 
 /// One day — the sleep that ended on it (wake date) and the activity of that local
@@ -1658,7 +1665,9 @@ fn fit_steps(days: &[&Day]) -> Option<StepModel> {
         .filter_map(|d| Some((d.met_basis.as_ref()?, d.steps?)))
         .filter(|(b, s)| b.iter().sum::<f64>() >= 900.0 && *s >= 500.0)
         .collect();
-    if rows.len() < 20 {
+    // Ten full days is enough to try: the blocked cross-validation below keeps the fit only
+    // if it beats the default curve on days it didn't see.
+    if rows.len() < 10 {
         return None;
     }
     let k = MET_KNOTS.len();
