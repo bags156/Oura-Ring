@@ -246,6 +246,20 @@ pub fn anchor_offset(app_ages: &[f64], oura_ages: &[f64]) -> Option<f64> {
     Some((median(&mut o)? - median(&mut a)?).clamp(-25.0, 25.0))
 }
 
+/// `(estimate, low, high)` from recent nightly raw ages and the anchor offset:
+/// the median, give or take 1.5 × the nights' median absolute deviation, at least
+/// ±5 years (the published relation's spread between people is wide).
+pub fn range(raw_ages: &[f64], offset: f64) -> Option<(f64, f64, f64)> {
+    if raw_ages.len() < 3 {
+        return None;
+    }
+    let mut v: Vec<f64> = raw_ages.iter().map(|a| a + offset).collect();
+    let mid = median(&mut v)?;
+    let mut dev: Vec<f64> = v.iter().map(|a| (a - mid).abs()).collect();
+    let half = (1.5 * median(&mut dev)?).max(5.0).round();
+    Some((mid.round(), (mid - half).round(), (mid + half).round()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +317,9 @@ mod tests {
         assert_eq!(age_of(-5.0), 15.0);
         assert_eq!(anchor_offset(&[50.0, 52.0, 48.0], &[35.0, 36.0]), Some(-14.0));
         assert_eq!(anchor_offset(&[50.0], &[35.0, 36.0]), None);
+        assert_eq!(range(&[50.0, 52.0, 48.0], -14.0), Some((36.0, 31.0, 41.0)));
+        // noisy nights widen the range
+        assert_eq!(range(&[40.0, 60.0, 50.0, 30.0, 70.0], 0.0), Some((50.0, 35.0, 65.0)));
+        assert_eq!(range(&[50.0, 52.0], 0.0), None);
     }
 }

@@ -73,7 +73,12 @@ fn with_health(mut v: Value, measures_path: &str, tz: f64, now: f64) -> Value {
     let (est, anch) = (meta["estimated"].as_bool().unwrap_or(false), meta["anchored"].as_bool().unwrap_or(false));
     v["health_radar"] = radar::build(&v["trends"], &v["symptoms"], &bp, today, now, est, anch);
     v["blood_pressure"] = Value::Array(bp.iter().rev().take(30).map(|m| m.to_json()).collect());
-    v["labs"] = labs::labs(&journal::measures(measures_path, "lab:", 0));
+    let female = v["profile"]["sex"].as_str().and_then(|x| match x.chars().next()?.to_ascii_lowercase() {
+        'f' => Some(true),
+        'm' => Some(false),
+        _ => None,
+    });
+    v["labs"] = labs::labs(&journal::measures(measures_path, "lab:", 0), female);
     // meals from the days' tags, for the glucose rise after each
     let meals: Vec<(f64, String)> = v["days"]
         .as_array()

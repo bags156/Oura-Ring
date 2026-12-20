@@ -117,6 +117,7 @@ pub fn breathing(bdi: &[(i64, f64)], today: i64, estimated: bool, anchored: bool
         "trend": trend,
         "summary": summary,
         "estimated": estimated,
+        "experimental": estimated,
         "anchored": anchored,
         "series": bdi.iter().filter(|(d, _)| *d > today - 30).map(|(d, v)| json!([d, r1(*v)])).collect::<Vec<_>>(),
     })
