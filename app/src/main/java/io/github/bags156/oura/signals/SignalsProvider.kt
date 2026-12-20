@@ -14,7 +14,7 @@ import java.security.MessageDigest
 import java.time.LocalDate
 
 /**
- * Shares today's readiness with your launcher's "Your apps" block. Only the launcher can read it,
+ * Shares today's readiness, sleep, activity and steps with your launcher's "Your apps" block. Only the launcher can read it,
  * checked by package and signing key, and it never leaves the phone. Demo data is never shared.
  */
 class SignalsProvider : ContentProvider() {
@@ -24,8 +24,10 @@ class SignalsProvider : ContentProvider() {
         val cursor = MatrixCursor(COLUMNS)
         val context = context ?: return cursor
         if (!isLauncher(context, callingPackage) || !Repository.ready || Repository.prefs.demoMode) return cursor
-        val s = ReadinessSignal.of(Repository.latestView(), LocalDate.now().toString())
-        cursor.addRow(arrayOf<Any?>(ReadinessSignal.ID, ReadinessSignal.TITLE, s.value, s.detail, s.state, s.progress, null, System.currentTimeMillis()))
+        val now = System.currentTimeMillis()
+        DaySignals.of(Repository.latestView(), LocalDate.now().toString()).forEach { s ->
+            cursor.addRow(arrayOf<Any?>(s.id, s.title, s.value, s.detail, s.state, s.progress, null, now))
+        }
         return cursor
     }
 
@@ -42,7 +44,7 @@ class SignalsProvider : ContentProvider() {
 
         fun uri(context: Context): Uri = Uri.parse("content://${context.packageName}.signals/signals")
 
-        /** Tells the launcher readiness may have changed. */
+        /** Tells the launcher today's numbers may have changed. */
         fun changed(context: Context) {
             runCatching { context.contentResolver.notifyChange(uri(context), null) }
         }
