@@ -73,6 +73,8 @@ class MainActivity : ComponentActivity() {
             "resilience" -> nav.push(Screen.Resilience)
             "symptoms" -> nav.push(Screen.Symptoms)
             "radar" -> nav.push(Screen.HealthRadar)
+            "labs" -> nav.push(Screen.Labs)
+            "glucose" -> nav.push(Screen.Glucose)
             "profile" -> nav.push(Screen.Profile)
             "goals" -> nav.push(Screen.Goals)
             "data" -> nav.push(Screen.Data)

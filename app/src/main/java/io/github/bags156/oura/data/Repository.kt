@@ -120,9 +120,19 @@ object Repository {
         if (n >= 0) prefs.lastPhoneStepsUnix = now
     }
 
+    /** Pull glucose readings from Health Connect (at most every 15 minutes). */
+    suspend fun syncGlucose(force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!prefs.glucose || prefs.demoMode) return@withContext
+        val now = System.currentTimeMillis() / 1000
+        if (!force && now - prefs.lastGlucoseUnix < 15 * 60) return@withContext
+        val n = runCatching { io.github.bags156.oura.health.Glucose.sync(app, measuresPath) }.getOrDefault(-1)
+        if (n >= 0) prefs.lastGlucoseUnix = now
+    }
+
     /** Recompute the view model from the database (off the main thread). */
     suspend fun refresh() = withContext(Dispatchers.Default) {
         runCatching { syncPhoneSteps() }
+        runCatching { syncGlucose() }
         refreshLock.withLock {
             _refreshing.value = true
             try {
