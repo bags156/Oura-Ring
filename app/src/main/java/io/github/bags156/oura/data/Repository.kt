@@ -55,6 +55,14 @@ object Repository {
     private val _refreshing = MutableStateFlow(false)
     val refreshing: StateFlow<Boolean> = _refreshing
 
+    /** Set up by the app's start, which runs before anything reads from outside. */
+    val ready: Boolean get() = this::app.isInitialized
+
+    /** The current view, or the last one saved, for readers outside the screen (the launcher). */
+    fun latestView(): AppView? = _view.value ?: runCatching {
+        cacheFile().takeIf { it.exists() }?.let { AppView(JSONObject(it.readText())) }
+    }.getOrNull()
+
     fun init(context: Context) {
         app = context.applicationContext
         prefs = Prefs(app)
@@ -68,6 +76,8 @@ object Repository {
             }
             refresh()
         }
+        // The launcher's "Your apps" block reads today's readiness again whenever the view changes.
+        scope.launch { view.collect { io.github.bags156.oura.signals.SignalsProvider.changed(app) } }
     }
 
     private fun dir(name: String): File = File(app.filesDir, name).apply { mkdirs() }
