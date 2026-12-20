@@ -92,6 +92,10 @@ To go back to the Oura app: Ring → Ring key → Factory reset, then set the ri
 
 **Firmware updates** need Oura's servers. If you want one, sync here, reset, update in the Oura app, then reset again and pair here using your saved key (*I have a key from an earlier pairing*).
 
+## This app vs Oura
+
+Signed in, Ring → **This app vs Oura** shows what the app would calculate if the ring were paired with it instead of the Oura app (direct ring mode), run on the same measurements Oura uploaded, next to Oura's own numbers: readiness, sleep and activity scores (how far apart, which way, the biggest miss, and how close once tuned to your history), steps, sleep-stage agreement once there are 20 nights to train and test on, the contributors that differ most, and a day-by-day table.
+
 ## Share your data
 
 Signed in to your Oura account, Ring → **Share my data** saves everything the app has downloaded (Oura's own daily readiness, sleep scores, sleep sessions, activity, stress, resilience, SpO₂, VO₂ max, workouts and rest mode) as one JSON file and opens the share sheet, so you can save it or send it for analysis. Your profile and the 5-minute heart-rate stream are left out, and nothing leaves the phone unless you share the file. The first sign-in downloads your history back as far as the app's backfill setting.
