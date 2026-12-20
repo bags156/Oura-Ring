@@ -38,6 +38,8 @@
 
     <queries>
         <package android:name="com.google.android.apps.healthdata" />
+        <!-- Lets the signals provider check that it's talking to your launcher. -->
+        <package android:name="dev.bags156.launcher" />
     </queries>
 
     <application
@@ -103,5 +105,11 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Today's readiness for your launcher's "Your apps" block. Answers only the launcher. -->
+        <provider
+            android:name=".signals.SignalsProvider"
+            android:authorities="${applicationId}.signals"
+            android:exported="true" />
     </application>
 </manifest>
