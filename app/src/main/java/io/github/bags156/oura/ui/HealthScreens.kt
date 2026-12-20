@@ -73,6 +73,7 @@ fun HealthScreen(nav: Nav, view: AppView?) {
             item { Note("Your long-term health picture fills in as nights accumulate.") }
             return@LazyColumn
         }
+        item { HealthRadarCard(nav, view) }
         // resilience
         item {
             val r = view.resilience

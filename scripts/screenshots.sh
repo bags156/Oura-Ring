@@ -87,7 +87,7 @@ for tab in sleep activity health ring; do
   scroll_down; shoot "02-$tab-3" 2
 done
 
-for screen in readiness trends stress heart workout resilience symptoms pair goals sync; do
+for screen in readiness trends stress heart workout resilience symptoms radar pair goals sync; do
   launch --es demo 1 --es screen "$screen"
   shoot "03-$screen" 6
   scroll_down; shoot "03-$screen-2" 2

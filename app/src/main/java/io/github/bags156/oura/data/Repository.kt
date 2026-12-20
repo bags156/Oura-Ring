@@ -103,6 +103,9 @@ object Repository {
     val realDbPath: String get() = File(dir("ring"), "oura.db").path
     val realJournalPath: String get() = File(dir("ring"), "journal.db").path
 
+    /** Your own measurements (blood pressure, labs, glucose) live in one place, the same in either mode. */
+    val measuresPath: String get() = if (prefs.demoMode) journalPath else realJournalPath
+
     private fun cacheFile(): File = File(activeDir, "view_cache.json")
 
     fun tzHours(): Double = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 3_600_000.0
@@ -124,7 +127,7 @@ object Repository {
             _refreshing.value = true
             try {
                 val t0 = System.currentTimeMillis()
-                val json = if (prefs.cloud) cloudViewJson(journalPath, tzHours(), 120u) else appViewJson(dbPath, journalPath, tzHours(), 120u)
+                val json = if (prefs.cloud) cloudViewJson(journalPath, measuresPath, tzHours(), 120u) else appViewJson(dbPath, journalPath, measuresPath, tzHours(), 120u)
                 val obj = JSONObject(json)
                 _view.value = AppView(obj)
                 runCatching { cacheFile().writeText(json) }

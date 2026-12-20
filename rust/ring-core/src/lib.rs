@@ -18,6 +18,8 @@ pub mod calib;
 pub mod cloud;
 pub mod demo;
 pub mod detect;
+pub mod breathing;
+pub mod radar;
 pub mod ext;
 pub mod history;
 pub mod staging;
@@ -45,16 +47,48 @@ fn sql_err(e: rusqlite::Error) -> SyncError {
 /// The app's whole view model (see `view.rs`). `tz_hours` is the phone's current
 /// UTC offset in hours (fractional allowed). Returns JSON, or `{ "error": … }`.
 #[uniffi::export]
-pub fn app_view_json(db_path: String, journal_path: String, tz_hours: f64, max_days: u32) -> String {
+pub fn app_view_json(db_path: String, journal_path: String, measures_path: String, tz_hours: f64, max_days: u32) -> String {
     if !std::path::Path::new(&db_path).exists() {
         return json!({ "has_data": false, "error": null, "days": [] }).to_string();
     }
-    view::build_view(
+    let v = view::build_view(
         std::path::Path::new(&db_path),
         &journal_path,
         &view::ViewOptions { tz_hours, now_unix: now_unix_f(), max_days: max_days as usize },
+    );
+    with_health(v, &measures_path, tz_hours, now_unix_f()).to_string()
+}
+
+/// Adds Health Radar, lab results and glucose to a view. Your measurements live in
+/// `measures_path` (the ring journal), so they're the same in either mode.
+fn with_health(mut v: Value, measures_path: &str, tz: f64, now: f64) -> Value {
+    if !v.is_object() || !v["has_data"].as_bool().unwrap_or(false) {
+        return v;
+    }
+    let today = ((now + tz * 3600.0) / 86_400.0).floor() as i64;
+    let bp = journal::measures(measures_path, "bp", now as i64 - 90 * 86_400);
+    let meta = &v["breathing_meta"];
+    let (est, anch) = (meta["estimated"].as_bool().unwrap_or(false), meta["anchored"].as_bool().unwrap_or(false));
+    v["health_radar"] = radar::build(&v["trends"], &v["symptoms"], &bp, today, now, est, anch);
+    v["blood_pressure"] = Value::Array(bp.iter().rev().take(30).map(|m| m.to_json()).collect());
+    v
+}
+
+/// Save a measurement: `kind` is `bp` (value = systolic, value2 = diastolic),
+/// `glucose` (mg/dL) or `lab:<key>`. Returns the row id.
+#[uniffi::export]
+pub fn journal_add_measure(measures_path: String, unix: i64, kind: String, value: f64, value2: Option<f64>, unit: String, note: String) -> Result<i64, SyncError> {
+    journal::add_measure(
+        &measures_path,
+        &journal::Measure { id: 0, unix, kind, value, value2, unit, source: "manual".into(), note },
     )
-    .to_string()
+    .map_err(sql_err)
+}
+
+/// Measurements whose kind starts with `kind_prefix` since `since_unix`, oldest first.
+#[uniffi::export]
+pub fn journal_measures_json(measures_path: String, kind_prefix: String, since_unix: i64) -> String {
+    Value::Array(journal::measures(&measures_path, &kind_prefix, since_unix).iter().map(|m| m.to_json()).collect()).to_string()
 }
 
 /// One date's full day view (any date: the ring's data as of that day, else your
@@ -176,8 +210,9 @@ pub fn cloud_rebuild(journal_path: String, tz_hours: f64) -> Result<String, Sync
 
 /// The app view built from your Oura account's data (same schema as `app_view_json`).
 #[uniffi::export]
-pub fn cloud_view_json(journal_path: String, tz_hours: f64, max_days: u32) -> String {
-    cloud::view_json(&journal_path, tz_hours, now_unix_f(), max_days as usize).to_string()
+pub fn cloud_view_json(journal_path: String, measures_path: String, tz_hours: f64, max_days: u32) -> String {
+    let now = now_unix_f();
+    with_health(cloud::view_json(&journal_path, tz_hours, now, max_days as usize), &measures_path, tz_hours, now).to_string()
 }
 
 /// One date from your Oura account (same schema as `day_detail_json`).
@@ -301,7 +336,7 @@ pub fn journal_tags_json(journal_path: String) -> String {
     }
 }
 
-/// Delete a row from `tags`, `workouts` or `spot_readings`.
+/// Delete a row from `tags`, `workouts`, `spot_readings` or `measures`.
 #[uniffi::export]
 pub fn journal_delete(journal_path: String, table: String, id: i64) -> Result<(), SyncError> {
     journal::delete_row(&journal_path, &table, id).map_err(sql_err)
@@ -359,10 +394,23 @@ mod tests {
         let journal = dir.join("journal.db").to_string_lossy().into_owned();
         let n = write_demo_data(db.clone(), 30, -6.0).unwrap();
         assert!(n > 10_000, "demo inserted {n} events");
-        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), -6.0, 60)).unwrap();
+        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), journal.clone(), -6.0, 60)).unwrap();
         assert_eq!(v["has_data"], true, "{v}");
         let days = v["days"].as_array().unwrap();
         assert!(days.len() >= 28, "days {}", days.len());
+        // Health Radar and nighttime breathing come through on demo nights
+        assert!(v["health_radar"]["headline"].is_string(), "{}", v["health_radar"]);
+        // demo nights carry sparse beats and oxygen, so breathing honestly waits for data
+        assert_eq!(v["health_radar"]["breathing"]["available"], false, "{}", v["health_radar"]["breathing"]);
+        assert_eq!(v["health_radar"]["strain"]["available"], true);
+        // a cuff reading shows up in the heart area
+        let now = now_unix_f() as i64;
+        for i in 0..3 {
+            journal_add_measure(journal.clone(), now - i * 86_400, "bp".into(), 128.0, Some(78.0), "mmHg".into(), String::new()).unwrap();
+        }
+        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), journal.clone(), -6.0, 60)).unwrap();
+        assert_eq!(v["health_radar"]["heart"]["bp"]["category"], "elevated", "{}", v["health_radar"]["heart"]);
+        assert_eq!(v["blood_pressure"].as_array().unwrap().len(), 3);
         // yesterday's wake date has all three scores
         let with_all = days
             .iter()
@@ -401,12 +449,12 @@ mod tests {
         let zip = dir.join("export.zip").to_string_lossy().into_owned();
         write_demo_data(db.clone(), 30, -6.0).unwrap();
         // before: built-in curves
-        let before: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), -6.0, 60)).unwrap();
+        let before: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), journal.clone(), -6.0, 60)).unwrap();
         assert_eq!(before["calibration"]["active"], false);
         write_demo_export(zip.clone(), 200, 31, -6.0).unwrap();
         let rep: Value = serde_json::from_str(&oura_import(journal.clone(), db.clone(), zip, -6.0).unwrap()).unwrap();
         assert_eq!(rep["import"]["days"], 200, "{rep}");
-        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), -6.0, 60)).unwrap();
+        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), journal.clone(), -6.0, 60)).unwrap();
         let c = &v["calibration"];
         assert_eq!(c["active"], true, "{c}");
         for k in ["sleep", "readiness", "activity", "steps"] {
@@ -475,7 +523,7 @@ mod tests {
         assert!((300.0..900.0).contains(&kcal), "kcal {kcal}");
         journal_add_tag(journal.clone(), now - 100, "caffeine".into(), "late coffee".into()).unwrap();
         journal_set_rest_mode(journal.clone(), true).unwrap();
-        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), 0.0, 30)).unwrap();
+        let v: Value = serde_json::from_str(&app_view_json(db.clone(), journal.clone(), journal.clone(), 0.0, 30)).unwrap();
         assert_eq!(v["rest_mode"]["active"], true);
         let today = &v["days"][0];
         assert!(today["tags"].as_array().unwrap().len() == 1 || v["days"][1]["tags"].as_array().unwrap().len() == 1);
@@ -489,7 +537,7 @@ mod tests {
 
     #[test]
     fn missing_database_is_not_an_error() {
-        let v: Value = serde_json::from_str(&app_view_json("/nonexistent/x.db".into(), "/tmp/j.db".into(), 0.0, 10)).unwrap();
+        let v: Value = serde_json::from_str(&app_view_json("/nonexistent/x.db".into(), "/tmp/j.db".into(), "/tmp/j.db".into(), 0.0, 10)).unwrap();
         assert_eq!(v["has_data"], false);
     }
 }
