@@ -924,6 +924,23 @@ pub fn load_nights(journal_path: &str) -> Vec<(NightSignals, Vec<u8>)> {
         .unwrap_or_default()
 }
 
+/// Every stored night with its date: (day, signals, Oura's stages).
+pub fn load_nights_by_day(journal_path: &str) -> Vec<(i64, NightSignals, Vec<u8>)> {
+    let Ok(c) = journal::open(journal_path) else { return vec![] };
+    let Ok(mut st) = c.prepare("SELECT day, json FROM oura_nights ORDER BY day") else { return vec![] };
+    st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|(day, s)| {
+                    let v: Value = serde_json::from_str(&s).ok()?;
+                    let sig: NightSignals = serde_json::from_value(v["s"].clone()).ok()?;
+                    Some((day, sig, digits(v["l"].as_str())))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// One imported night's signals + Oura's stages.
 pub fn load_night(journal_path: &str, day: i64) -> Option<(NightSignals, Vec<u8>)> {
     let c = journal::open(journal_path).ok()?;
@@ -1042,6 +1059,10 @@ pub fn import(
     });
     let _ = journal::set_setting(journal_path, "oura_import", &summary.to_string());
     Ok(json!({ "import": summary, "calibration": cal.report(), "staging": staging_report(staging_metrics.as_ref()) }))
+}
+
+pub(crate) fn staging_report_of(m: Option<&staging::StagingMetrics>) -> Value {
+    staging_report(m)
 }
 
 /// The calibration screen's data: last import + calibration report.

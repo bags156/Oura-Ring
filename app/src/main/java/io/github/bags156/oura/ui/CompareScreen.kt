@@ -43,7 +43,11 @@ import org.json.JSONObject
 @Composable
 fun CompareScreen(nav: Nav) {
     var result by remember { mutableStateOf<JSONObject?>(null) }
-    LaunchedEffect(Unit) { result = Repository.compareJson() }
+    var direct by remember { mutableStateOf<JSONObject?>(null) }
+    LaunchedEffect(Unit) {
+        result = Repository.compareJson()
+        direct = Repository.directModeStatus()
+    }
     val r = result
 
     DetailScaffold("This app vs Oura", onBack = { nav.pop() }) {
@@ -86,6 +90,7 @@ fun CompareScreen(nav: Nav) {
                         }
                     }
                 }
+                direct?.let { st -> item { SectionTitle("Direct ring mode") }; item { DirectModeCard(st) } }
                 item { SectionTitle("Day by day") }
                 item { DayTable(r.arr("days").objects()) }
             }
@@ -220,5 +225,30 @@ private fun PairCell(app: Double?, oura: Double?, modifier: Modifier, steps: Boo
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
         Text(fmt(app), style = MaterialTheme.typography.bodyMedium, color = Palette.Text)
         Text(fmt(oura), style = MaterialTheme.typography.labelSmall, color = Palette.TextDim)
+    }
+}
+
+/** What direct ring mode has learned so far from your Oura account, so it starts tuned to you. */
+@Composable
+private fun DirectModeCard(st: JSONObject) {
+    val cal = st.obj("calibration")
+    val days = cal.int("days") ?: 0
+    val parts = cal.arr("contributors").objects()
+    val used = parts.count { it.bool("used") }
+    Card {
+        if (days == 0) {
+            Text("Not tuned yet", style = MaterialTheme.typography.titleSmall)
+            Note("After your next sync, the app copies what your Oura account shows into direct ring mode and keeps learning from every sync.")
+            return@Card
+        }
+        Text("Tuned to $days days of your Oura history", style = MaterialTheme.typography.titleSmall)
+        Note("If you switch to pairing the ring with this app, it starts with this. It learns again after every sync, and a learned piece is used only when it beats the built-in math on days it didn't learn from.")
+        KeyValue("Score parts using your curves", "$used of ${parts.size}")
+        KeyValue("Steps", if (cal.obj("steps").bool("used")) "your own curve" else "built-in curve for now")
+        KeyValue(
+            "Sleep stages",
+            if (st.bool("staging_used")) "your own model (${Fmt.int(st.obj("staging").num("accuracy")?.times(100))}% match)"
+            else "Oura-style model after 20 nights",
+        )
     }
 }

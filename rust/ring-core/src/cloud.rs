@@ -361,6 +361,107 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     Some(v[v.len() / 2])
 }
 
+// ── carry over: what your Oura account teaches direct ring mode ──────────────
+
+/// Carry what your Oura account has taught the app into direct ring mode, so it starts (and
+/// keeps getting) tuned to you without an export: the account's days and nights are merged
+/// into the ring journal's Oura history (the account wins over an older export for the same
+/// day, since Oura revises recent scores), Oura's workouts are added, and the calibration and
+/// the personal sleep-staging model are refit on everything.
+///
+/// Runs after each sync, but only refits when something changed: a new day or night, or a
+/// revised recent score. The staging model retrains only when the nights changed.
+pub fn carry_over(ring_journal: &str, cloud_journal: &str, weight_kg: f64, age: f64, now_unix: f64) -> Result<Value, String> {
+    let account = history::load_history(cloud_journal);
+    let Some(last) = account.last() else {
+        return Ok(json!({ "carried": false, "reason": "nothing downloaded yet" }));
+    };
+    let account_nights = history::load_nights_by_day(cloud_journal);
+    // What changed: counts, the newest day, and the last 10 days' scores (Oura revises those).
+    let recent: f64 = account
+        .iter()
+        .rev()
+        .take(10)
+        .flat_map(|d| ["readiness", "sleep", "activity"].map(|k| d.oura.get(k).copied().unwrap_or(0.0)))
+        .sum();
+    let days_sig = format!("{}:{}:{}", account.len(), last.day, recent);
+    let nights_sig = format!("{}:{}", account_nights.len(), account_nights.last().map_or(0, |n| n.0));
+    let previous: Value = journal::get_setting(ring_journal, "account_carry")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let days_changed = previous["days_sig"].as_str() != Some(days_sig.as_str());
+    let nights_changed = previous["nights_sig"].as_str() != Some(nights_sig.as_str());
+    if !days_changed && !nights_changed {
+        return Ok(json!({ "carried": false, "reason": "up to date" }));
+    }
+
+    // days: an earlier export's history, then your account's on top
+    let mut days: BTreeMap<i64, Day> = history::load_history(ring_journal).into_iter().map(|d| (d.day, d)).collect();
+    for d in &account {
+        days.insert(d.day, d.clone());
+    }
+    let days: Vec<Day> = days.into_values().collect();
+    history::save_history(ring_journal, &days).map_err(|e| e.to_string())?;
+
+    // nights (signals + Oura's stages), the same way
+    let mut nights: BTreeMap<i64, (crate::staging::NightSignals, Vec<u8>)> = history::load_nights_by_day(ring_journal)
+        .into_iter()
+        .map(|(d, s, l)| (d, (s, l)))
+        .collect();
+    for (d, s, l) in account_nights {
+        nights.insert(d, (s, l));
+    }
+    let nights: Vec<(i64, crate::staging::NightSignals, Vec<u8>)> = nights.into_iter().map(|(d, (s, l))| (d, s, l)).collect();
+    history::save_nights(ring_journal, &nights).map_err(|e| e.to_string())?;
+
+    // Oura's workouts
+    let existing = journal::workouts(ring_journal).unwrap_or_default();
+    let mut added = 0;
+    for w in journal::workouts(cloud_journal).unwrap_or_default() {
+        if !existing.iter().any(|e| (e.start_unix - w.start_unix).abs() < 120) {
+            let copy = journal::Workout { id: 0, ..w };
+            if journal::save_workout(ring_journal, &copy).is_ok() {
+                added += 1;
+            }
+        }
+    }
+
+    let cal = history::recalibrate(ring_journal, weight_kg, age);
+    let staging = if nights_changed { history::retrain_staging(ring_journal) } else { None };
+    let count = |f: fn(&Day) -> bool| days.iter().filter(|d| f(d)).count();
+    let summary = json!({
+        "source": "account",
+        "imported_unix": now_unix,
+        "days": days.len(),
+        "first_day": days.first().map(|d| d.day),
+        "last_day": days.last().map(|d| d.day),
+        "sleep_scores": count(|d| d.oura.contains_key("sleep")),
+        "readiness_scores": count(|d| d.oura.contains_key("readiness")),
+        "activity_scores": count(|d| d.oura.contains_key("activity")),
+        "nights": count(|d| d.total_sleep_min.is_some()),
+        "workouts_added": added,
+        "hypnograms": nights.len(),
+    });
+    let _ = journal::set_setting(ring_journal, "oura_import", &summary.to_string());
+    let _ = journal::set_setting(
+        ring_journal,
+        "account_carry",
+        &json!({ "days_sig": days_sig, "nights_sig": nights_sig, "unix": now_unix }).to_string(),
+    );
+    Ok(json!({
+        "carried": true,
+        "import": summary,
+        "calibration": cal.report(),
+        "staging": if nights_changed { history::staging_report_of(staging.as_ref()) } else { Value::Null },
+    }))
+}
+
+/// Age and weight from your Oura profile, for the calibration.
+pub fn profile(cloud_journal: &str) -> (Option<f64>, Option<f64>) {
+    let p = latest_doc(cloud_journal, "personal_info").unwrap_or(Value::Null);
+    (f(&p["age"]), f(&p["weight"]))
+}
+
 // ── shadow mode: this app's own math on your Oura measurements ───────────────
 
 const COMPARED: [&str; 3] = ["readiness", "sleep", "activity"];
@@ -1140,6 +1241,36 @@ mod tests {
             v["calendar"].as_array().unwrap().len(),
             st["days"].as_u64().unwrap() as usize
         );
+    }
+
+    #[test]
+    fn carry_over_tunes_direct_ring_mode_and_skips_when_nothing_changed() {
+        let (_d, cloud_j) = tmp();
+        let (_e, ring_j) = tmp();
+        let tz = -6.0;
+        let now = 1_797_800_000.0;
+        // an older export already in direct ring mode: a day the account doesn't have
+        let old = Day { day: day_number("2025-01-15").unwrap(), imported: true, ..Default::default() };
+        history::save_history(&ring_j, &[old]).unwrap();
+        write_demo(&cloud_j, 40, tz, now).unwrap();
+        let account = history::load_history(&cloud_j);
+
+        let r = carry_over(&ring_j, &cloud_j, 75.0, 35.0, now).unwrap();
+        assert_eq!(r["carried"], true, "{r}");
+        let ring = history::load_history(&ring_j);
+        assert_eq!(ring.len(), account.len() + 1, "keeps the export's day and adds the account's");
+        assert!(ring.iter().any(|d| d.day == day_number("2025-01-15").unwrap()));
+        assert!(history::load_calibration(&ring_j).days > 0);
+        assert_eq!(history::load_nights_by_day(&ring_j).len(), history::load_nights_by_day(&cloud_j).len());
+        assert_eq!(history::status(&ring_j)["import"]["source"], "account");
+
+        // nothing new: no refit
+        let again = carry_over(&ring_j, &cloud_j, 75.0, 35.0, now + 3600.0).unwrap();
+        assert_eq!(again["carried"], false, "{again}");
+
+        // nothing downloaded: nothing to carry
+        let (_f, empty) = tmp();
+        assert_eq!(carry_over(&ring_j, &empty, 75.0, 35.0, now).unwrap()["carried"], false);
     }
 
     #[test]

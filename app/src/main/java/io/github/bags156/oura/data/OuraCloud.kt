@@ -3,6 +3,7 @@ package io.github.bags156.oura.data
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import io.github.bags156.oura.core.cloudCarryOver
 import io.github.bags156.oura.core.cloudForgetWindow
 import io.github.bags156.oura.core.cloudRebuild
 import io.github.bags156.oura.core.cloudStore
@@ -473,6 +474,12 @@ object OuraCloud {
                 }
                 _state.value = State(true, "Updating", "Building your days…", 1f)
                 val status = JSONObject(cloudRebuild(journal, tz))
+                // Teach direct ring mode what the account just showed: history, nights, calibration
+                // and the staging model, refit only when something changed.
+                _state.value = State(true, "Updating", "Learning from your Oura scores…", 1f)
+                runCatching { JSONObject(cloudCarryOver(Repository.realJournalPath, Repository.realDbPath, journal)) }
+                    .onSuccess { r -> RingLog.d("cloud", if (r.optBoolean("carried")) "direct mode tuned to ${r.optJSONObject("import")?.optInt("days")} days" else "direct mode: ${r.optString("reason")}") }
+                    .onFailure { e -> RingLog.d("cloud", "carry over failed: ${e.message}") }
                 if (backfill) prefs.cloudBackfilled = true
                 prefs.lastCloudSyncUnix = System.currentTimeMillis() / 1000
                 prefs.lastCloudError = null

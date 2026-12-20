@@ -96,6 +96,8 @@ To go back to the Oura app: Ring → Ring key → Factory reset, then set the ri
 
 Signed in, Ring → **This app vs Oura** shows what the app would calculate if the ring were paired with it instead of the Oura app (direct ring mode), run on the same measurements Oura uploaded, next to Oura's own numbers: readiness, sleep and activity scores (how far apart, which way, the biggest miss, and how close once tuned to your history), steps, sleep-stage agreement once there are 20 nights to train and test on, the contributors that differ most, and a day-by-day table.
 
+Signed in, the app also **carries what it learns into direct ring mode** after every sync: your Oura days and nights become direct mode's history (on top of any export you imported), Oura's workouts are added, and the calibration and personal sleep-staging model are refit whenever there's a new day, a new night or a revised score. So if you ever pair the ring with this app instead, it starts tuned to you, and every sync until then makes it a little closer to Oura. *This app vs Oura* shows how far it has got.
+
 ## Share your data
 
 Signed in to your Oura account, Ring → **Share my data** saves everything the app has downloaded (Oura's own daily readiness, sleep scores, sleep sessions, activity, stress, resilience, SpO₂, VO₂ max, workouts and rest mode) as one JSON file and opens the share sheet, so you can save it or send it for analysis. Your profile and the 5-minute heart-rate stream are left out, and nothing leaves the phone unless you share the file. The first sign-in downloads your history back as far as the app's backfill setting.
