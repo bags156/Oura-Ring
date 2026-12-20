@@ -17,6 +17,7 @@ uniffi::setup_scaffolding!();
 pub mod calib;
 pub mod cloud;
 pub mod demo;
+pub mod detect;
 pub mod ext;
 pub mod history;
 pub mod staging;

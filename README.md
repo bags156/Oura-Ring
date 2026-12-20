@@ -31,7 +31,7 @@ It builds on [open_oura](https://github.com/Th0rgal/open_oura) and [open_health]
 | Cardio capacity (VO₂ max) | ✅ | ≈ resting-HR method anchored to your last Oura (or lab) VO₂ max |
 | Your Oura history | ✅ | ✅ import the Membership Hub export: baselines, trends (1 year), workouts |
 | Workouts: live tracking with HR | ✅ | ✅ live HR, zones, calories, auto-reconnect |
-| Workout auto-detection | ✅ (cloud ML) | ≈ detects activity bouts; you choose the type |
+| Workout auto-detection | ✅ (cloud ML) | ≈ detects activity bouts and guesses walking, running, cycling or hiking from movement, ring step events and heart rate; one tap to add, or change the type |
 | Tags, rest mode | ✅ | ✅ |
 | Trends (7/30/90 days, 1 year) | ✅ | ✅ 18 metrics, including imported Oura history |
 | Browse back to any date (calendar) | ✅ | ✅ ring days scored as of that day; imported days show Oura's own scores and hypnogram |

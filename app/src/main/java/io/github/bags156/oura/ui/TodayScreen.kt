@@ -233,19 +233,26 @@ fun TodayScreen(nav: Nav, view: AppView?) {
                 Card {
                     pending.forEachIndexed { i, a ->
                         if (i > 0) androidx.compose.material3.HorizontalDivider(color = Palette.Line, modifier = Modifier.padding(vertical = 6.dp))
+                        val guess = a.optString("kind").takeIf { it.isNotBlank() && it != "other" }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
+                            Column(Modifier.weight(1f).clickable { confirm = a }) {
                                 Text(
-                                    "${a.optString("intensity").replaceFirstChar { it.uppercase() }} · ${Fmt.dur(a.num("duration_min"))}",
+                                    "${guess?.let { a.optString("kind_label") } ?: a.optString("intensity").replaceFirstChar { it.uppercase() }} · ${Fmt.dur(a.num("duration_min"))}",
                                     style = MaterialTheme.typography.titleSmall,
                                 )
                                 Text(
-                                    "${Fmt.clock(a.num("start_unix"))} · about ${Fmt.int(a.num("kcal"))} cal",
+                                    listOfNotNull(
+                                        Fmt.clock(a.num("start_unix")),
+                                        "about ${Fmt.int(a.num("kcal"))} cal",
+                                        a.num("avg_hr")?.let { "${Fmt.int(it)} bpm" },
+                                    ).joinToString(" · ") + if (guess != null) "\nTap to change the type" else "",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Palette.TextDim,
                                 )
                             }
-                            TextButton(onClick = { confirm = a }) { Text("Add", color = Palette.Activity) }
+                            TextButton(onClick = {
+                                if (guess != null) scope.launch { Actions.confirmDetected(a, guess) } else confirm = a
+                            }) { Text("Add", color = Palette.Activity) }
                             TextButton(onClick = { scope.launch { Actions.dismissDetected(a.optString("key")) } }) { Text("Dismiss", color = Palette.TextDim) }
                         }
                     }
@@ -385,6 +392,7 @@ fun TodayScreen(nav: Nav, view: AppView?) {
         WorkoutKindDialog(
             title = "What was it?",
             onDismiss = { confirm = null },
+            suggested = a.optString("kind").takeIf { it.isNotBlank() && it != "other" },
         ) { kind ->
             confirm = null
             scope.launch { Actions.confirmDetected(a, kind) }
@@ -426,13 +434,19 @@ val WORKOUT_KINDS = listOf(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun WorkoutKindDialog(title: String, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+fun WorkoutKindDialog(title: String, onDismiss: () -> Unit, suggested: String? = null, onPick: (String) -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (k in WORKOUT_KINDS) Pill(k, Palette.Text) { onPick(k.lowercase()) }
+            Column {
+                if (suggested != null) {
+                    Text("Looks like ${suggested.lowercase()} from your movement and heart rate.", style = MaterialTheme.typography.bodySmall, color = Palette.TextDim, modifier = Modifier.padding(bottom = 8.dp))
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val kinds = WORKOUT_KINDS.sortedByDescending { it.lowercase() == suggested }
+                    for (k in kinds) Pill(k, if (k.lowercase() == suggested) Palette.Activity else Palette.Text) { onPick(k.lowercase()) }
+                }
             }
         },
         confirmButton = {},
