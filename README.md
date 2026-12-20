@@ -63,11 +63,13 @@ You can look around first with **Look around with demo data first** (a year of g
 
 Oura only lets apps read your data through an API app registered to your own account. It's free and takes a couple of minutes, once:
 
-1. Open the [Oura developer portal](https://cloud.ouraring.com/oauth/applications) and sign in with your Oura account. Create a new application. Fill in any name, description, website and contact email (it's only for you).
+1. Open the [Oura developer portal](https://developer.ouraring.com/applications) and sign in with your Oura account. Create a new application. Fill in any name, description, website, contact email, privacy policy and terms URL (it's only for you; this repo's URL works for all of them).
 2. Under **Redirect URIs**, add exactly `http://localhost:47213/callback`.
 3. Tick every data scope it offers (daily, heart rate, personal, workout, session, tag, SpO₂, stress, ring configuration, heart health).
 4. Save, then copy the **Client ID** and **Client Secret**.
 5. In this app: **Use with the Oura app** → paste both → **Sign in with Oura**. Your browser opens Oura's sign-in page. After you allow access, it comes back to the app, which reads the last year of your data.
+
+Apps made on the newer portal get their tokens from `moi.ouraring.com`; older ones from `api.ouraring.com`. The app tries the first and falls back to the second, and remembers which one works.
 
 After that it checks for new data in the background (Ring → Background sync) and whenever you open the app. Tokens and the client secret are stored encrypted on the phone and only sent to Oura. Tags and workouts you log here stay on the phone, because the Oura API is read-only.
 
