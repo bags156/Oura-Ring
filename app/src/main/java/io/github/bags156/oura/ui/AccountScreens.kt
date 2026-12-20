@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import io.github.bags156.oura.data.AccountExport
 import io.github.bags156.oura.data.AppView
 import io.github.bags156.oura.data.OuraCloud
 import io.github.bags156.oura.data.Repository
@@ -52,7 +53,9 @@ import io.github.bags156.oura.data.num
 import io.github.bags156.oura.data.points
 import io.github.bags156.oura.data.str
 import io.github.bags156.oura.ring.SyncScheduler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private fun copy(context: Context, text: String) {
     (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Oura", text))
@@ -364,6 +367,23 @@ fun CloudRingScreen(nav: Nav, view: AppView?) {
             MenuRow(AppIcons.Ring, "Oura account", if (signedIn) OuraCloud.email ?: "Connected" else "Not signed in") { nav.push(Screen.OuraAccount) }
         }
         item { MenuRow(AppIcons.Refresh, "Background sync", if (prefs.backgroundSync) "Every ${prefs.syncIntervalMin} minutes" else "Off") { nav.push(Screen.BackgroundSync) } }
+        if (signedIn) item {
+            MenuRow(AppIcons.Tag, "Share my data", "Your downloaded Oura scores and sleep as one file, to save or send") {
+                scope.launch {
+                    val export = withContext(Dispatchers.IO) {
+                        runCatching { AccountExport.write(Repository.cloudJournalPath, java.io.File(context.cacheDir, "exports")) }
+                    }.getOrNull()
+                    when {
+                        export == null -> Actions.toast(context, "Couldn't build the file. Try syncing first.")
+                        export.documents == 0 -> Actions.toast(context, "Nothing downloaded yet. Sync with Oura first.")
+                        else -> {
+                            Actions.toast(context, "${export.days} days, ${export.first} to ${export.last}")
+                            shareFile(context, export.file, "application/json")
+                        }
+                    }
+                }
+            }
+        }
         item { SectionTitle("You") }
         item { MenuRow(AppIcons.Activity, "Goals & units", "Step goal, imperial/metric · activity target comes from Oura") { nav.push(Screen.Goals) } }
         item { MenuRow(AppIcons.Info, "Diagnostics", "Sync log") { nav.push(Screen.Diagnostics) } }
@@ -389,4 +409,15 @@ fun CloudRingScreen(nav: Nav, view: AppView?) {
             Spacer(Modifier.height(32.dp))
         }
     }
+}
+
+/** Hands [file] to Android's share sheet (save to Files, Drive, or send it). */
+private fun shareFile(context: Context, file: java.io.File, mime: String) {
+    val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+    context.startActivity(
+        Intent.createChooser(
+            Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+            "Share your Oura data",
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+    )
 }
