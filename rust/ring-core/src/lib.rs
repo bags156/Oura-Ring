@@ -185,6 +185,17 @@ pub fn cloud_day_json(journal_path: String, ymd: String, tz_hours: f64) -> Strin
     cloud::day_json(&journal_path, &ymd, tz_hours, now_unix_f()).to_string()
 }
 
+/// Carry what your Oura account has taught the app into direct ring mode (history, nights,
+/// workouts, calibration, staging model). Cheap when nothing changed. Returns a report JSON.
+#[uniffi::export]
+pub fn cloud_carry_over(ring_journal: String, ring_db: String, cloud_journal: String) -> Result<String, SyncError> {
+    let (w0, a0) = profile_basics(&ring_db);
+    let (age, weight) = cloud::profile(&cloud_journal);
+    let w = weight.filter(|w| *w > 20.0).unwrap_or(w0);
+    let a = age.filter(|a| *a > 0.0).unwrap_or(a0);
+    cloud::carry_over(&ring_journal, &cloud_journal, w, a, now_unix_f()).map(|v| v.to_string()).map_err(SyncError::Failed)
+}
+
 /// Shadow mode: this app's direct-ring-mode math on your Oura account's measurements,
 /// next to Oura's own scores, steps and stages.
 #[uniffi::export]

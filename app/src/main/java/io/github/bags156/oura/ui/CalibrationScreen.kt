@@ -116,10 +116,12 @@ fun CalibrationScreen(nav: Nav, view: AppView?) {
             }
         } else {
             item {
-                SectionTitle(if (demo) "Imported history (demo)" else "Imported history")
+                val fromAccount = imp.str("source") == "account"
+                SectionTitle(if (demo) "Imported history (demo)" else if (fromAccount) "Learned from your Oura account" else "Imported history")
                 Card {
                     Text("${cal.int("days") ?: 0} days", style = MaterialTheme.typography.headlineSmall)
                     Note("${epochDayTitle(cal.int("first_day"))} – ${epochDayTitle(cal.int("last_day"))}")
+                    if (fromAccount) Note("Updates after every sync with your Oura account, so it keeps learning while you use the Oura app.")
                     imp?.let { i ->
                         KeyValue("Nights", Fmt.int(i.num("nights")))
                         KeyValue("Days with Oura scores", Fmt.int(i.num("readiness_scores")))

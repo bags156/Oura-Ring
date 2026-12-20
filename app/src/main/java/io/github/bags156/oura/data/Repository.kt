@@ -243,6 +243,9 @@ object Repository {
     }
 
     /** Last import + calibration report for the screen's current data (demo or real). */
+    /** What direct ring mode has learned from your Oura account (or an export): the real ring journal's history status. */
+    fun directModeStatus(): JSONObject = runCatching { JSONObject(ouraHistoryStatus(realJournalPath)) }.getOrDefault(JSONObject())
+
     /** Shadow mode: this app's own math on your Oura account's measurements, next to Oura's. */
     suspend fun compareJson(): JSONObject = withContext(Dispatchers.IO) {
         runCatching { JSONObject(cloudCompareJson(cloudJournalPath, tzHours(), 30u)) }.getOrDefault(JSONObject())
