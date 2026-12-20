@@ -686,7 +686,7 @@ How it works
 • Bluetooth protocol, event decoders and analysis come from the open-source open_oura and open_health projects (MIT), which reverse-engineered the ring and verified it on a Ring 5.
 • The ring itself records heart beats, HRV, skin temperature, blood oxygen, movement and its own sleep stages. This app downloads that history and computes everything else on the phone.
 • Readiness, Sleep and Activity scores use Oura's contributor sets, Oura's published thresholds and the weights open_oura recovered. Import your Oura data export (Ring → Oura history & calibration) and every curve, weight, your activity goal and your step count are fitted to how Oura scored you — the screen shows the remaining error.
-• Daytime stress and resilience follow Oura's published design (heart rate, HRV and finger temperature against your own baseline); with an import, their levels match your Oura history. Bedtime guidance and detected workouts are this app's own.
+• Daytime stress and resilience follow Oura's published design (heart rate, HRV and finger temperature against your own baseline); with an import, their levels match your Oura history. Bedtime guidance and workout detection (walking, running, cycling and hiking guessed from movement, the ring's step events and heart rate) are this app's own.
 
 What it can't do
 • Oura Advisor (AI), Health Radar / blood-pressure signals, cardiovascular age, Oura's phone-side sleep staging and Real Steps models, automatic workout-type recognition, meals and glucose, Health Records and care services all depend on Oura's servers or proprietary models.

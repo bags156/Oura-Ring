@@ -1010,53 +1010,6 @@ fn stress_days(
 
 // ── detected activities ──────────────────────────────────────────────────────
 
-fn detect_activities(
-    met: &MetMinutes,
-    since_minute: i64,
-    tz: f64,
-    weight_kg: f64,
-    kcal_factor: f64,
-) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut cur: Option<(i64, i64, Vec<f64>)> = None;
-    let flush = |c: Option<(i64, i64, Vec<f64>)>, out: &mut Vec<Value>| {
-        if let Some((s, e, mets)) = c {
-            let dur = (e - s + 1) as f64;
-            if dur >= 10.0 {
-                let avg = mean(&mets).unwrap_or(0.0);
-                let unix_s = (s as f64 * 60.0) - tz * 3600.0;
-                out.push(json!({
-                    "key": format!("auto:{s}"),
-                    "start_unix": unix_s,
-                    "end_unix": unix_s + dur * 60.0,
-                    "duration_min": dur,
-                    "avg_met": round1(avg),
-                    "intensity": if avg >= 6.0 { "vigorous" } else { "moderate" },
-                    "kcal": (mets.iter().map(|m| (m - 1.0).max(0.0)).sum::<f64>() * weight_kg * kcal_factor / 60.0).round(),
-                }));
-            }
-        }
-    };
-    for (&minute, &m) in met.range(since_minute..) {
-        let active = m >= 3.5;
-        match (&mut cur, active) {
-            (Some((_, e, mets)), true) if minute - *e <= 3 => {
-                *e = minute;
-                mets.push(m);
-            }
-            (Some((_, e, _)), false) if minute - *e <= 3 => {}
-            _ => {
-                flush(cur.take(), &mut out);
-                if active {
-                    cur = Some((minute, minute, vec![m]));
-                }
-            }
-        }
-    }
-    flush(cur.take(), &mut out);
-    out
-}
-
 // ── scoring with (calibrated) contributor curves ─────────────────────────────
 
 /// `(value, unit, note)` shown next to a contributor.
@@ -2246,7 +2199,31 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
 
     // detected activities from the last 14 days that are not already logged
     let detected: Vec<Value> =
-        detect_activities(&met, (today - 13) * 1440, tz, weight, cal.kcal_factor())
+        {
+            let own_rhr: Vec<f64> = mains_sorted
+                .iter()
+                .rev()
+                .take(14)
+                .filter_map(|&i| nights[i].lowest_hr)
+                .collect();
+            let rhr = (own_rhr.len() >= 3).then(|| median(&own_rhr)).flatten();
+            let hrmax = workouts
+                .iter()
+                .filter_map(|w| w.max_hr)
+                .filter(|h| (120.0..=220.0).contains(h))
+                .fold(208.0 - 0.7 * age, f64::max);
+            crate::detect::detect(
+                &met,
+                &crate::detect::minute_hr(&beats, tz),
+                &crate::detect::minute_gait(&gait, tz),
+                (today - 13) * 1440,
+                tz,
+                weight,
+                cal.kcal_factor(),
+                rhr,
+                hrmax,
+            )
+        }
             .into_iter()
             .filter(|a| !a["key"].as_str().is_some_and(|k| dismissed.contains(k)))
             .filter(|a| {
