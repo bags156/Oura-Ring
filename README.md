@@ -42,7 +42,8 @@ It builds on [open_oura](https://github.com/Th0rgal/open_oura) and [open_health]
 | Data export | partial | ✅ SQLite backup, research CSVs, journal JSON |
 | Health Radar | ✅ | ≈ three areas against your own history: short-term strain (symptom radar), nighttime breathing (breathing disturbances an hour from overnight heart-rate surges and oxygen dips, scaled to your Oura history), heart strain (30-day resting HR and HRV vs. your usual, plus cuff blood-pressure readings you enter) |
 | Blood pressure signals (cuffless) | ✅ | ❌ Oura's model; enter cuff readings instead |
-| Oura Advisor (AI), cardiovascular age | ✅ | ❌ cloud services or proprietary models |
+| Cardiovascular age | ✅ | ≈ from overnight pulse-shape bursts (Pulse shape setting): the second-derivative aging index (Takazawa et al., 1998), lined up with your Oura history's cardiovascular age |
+| Oura Advisor (AI) | ✅ | ❌ not planned |
 | Glucose | ✅ (Dexcom Stelo) | ✅ any monitor that writes to Health Connect, or finger-stick readings: time in range, GMI, variability, today's curve, the rise after meals you tag |
 | Lab results | ✅ | ✅ 18 common markers you enter, with history and typical ranges |
 | Meal photos, Health Records import, care, community | ✅ | ❌ Oura services |

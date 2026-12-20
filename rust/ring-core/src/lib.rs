@@ -21,6 +21,7 @@ pub mod detect;
 pub mod breathing;
 pub mod radar;
 pub mod labs;
+pub mod cva;
 pub mod ext;
 pub mod history;
 pub mod staging;
@@ -86,6 +87,14 @@ fn with_health(mut v: Value, measures_path: &str, tz: f64, now: f64) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    // cardiovascular age: Oura's own from your history where the app has no estimate
+    if v["cardio_age"].is_null() {
+        let pts = radar::points(&v["trends"]["vascular_age"]);
+        v["cardio_age"] = match pts.last() {
+            Some((d, a)) => json!({ "available": true, "source": "oura", "age": a, "day": d }),
+            None => json!({ "available": false, "source": "oura" }),
+        };
+    }
     let glucose = journal::measures(measures_path, "glucose", now as i64 - 15 * 86_400);
     v["glucose"] = labs::glucose(&glucose, &meals, tz, now);
     v

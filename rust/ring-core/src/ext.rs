@@ -54,7 +54,12 @@ pub const MANAGED_FEATURES: &[(u8, &str, &str)] = &[
     (capability::REAL_STEPS, "real_steps", "Step detection"),
     (feature::EXERCISE_HR, "exercise_hr", "Workout heart rate"),
     (feature::RESTING_HR, "resting_hr", "Resting heart rate"),
+    // CAP_CVA_PPG_SAMPLER: short raw pulse-waveform bursts overnight (`cva_raw_ppg_data`)
+    (CVA_PPG, "cva_ppg", "Pulse shape (cardiovascular age)"),
 ];
+
+/// Feature id of the overnight pulse-waveform sampler (open_oura: `cva_ppg` = 0x0d).
+pub const CVA_PPG: u8 = 0x0d;
 
 fn feature_meta(id: u8) -> (&'static str, &'static str) {
     MANAGED_FEATURES

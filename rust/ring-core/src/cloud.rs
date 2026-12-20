@@ -35,6 +35,7 @@ const DAY_COLLECTIONS: &[&str] = &[
     "daily_resilience",
     "daily_spo2",
     "vo2_max",
+    "daily_cardiovascular_age",
     "workout",
 ];
 
@@ -663,6 +664,7 @@ pub fn view_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize) ->
             ("temp_dev", d.temp_dev),
             ("spo2", o("spo2")),
             ("bdi", o("bdi")),
+            ("vascular_age", o("vascular_age")),
             ("breath", d.breath),
             ("total_sleep_min", d.total_sleep_min),
             ("deep_min", d.deep_min),
@@ -967,6 +969,7 @@ fn collection_of_file(name: &str) -> Option<&'static str> {
         "dailyresilience" => "daily_resilience",
         "dailyspo" | "dailyspo2" => "daily_spo2",
         "vo2max" => "vo2_max",
+        "dailycardiovascularage" => "daily_cardiovascular_age",
         "workout" | "workouts" => "workout",
         _ => return None,
     })
@@ -1157,6 +1160,8 @@ mod tests {
         store(&j, "daily_resilience", &resil.to_string(), tz).unwrap();
         let vo2 = json!({ "data": [ { "id": "v", "day": "2026-12-01", "timestamp": "2026-12-01T00:00:00", "vo2_max": 44.0 } ] });
         store(&j, "vO2_max", &vo2.to_string(), tz).unwrap();
+        let cva = json!({ "data": [ { "id": "c", "day": "2026-12-06", "vascular_age": 31 } ] });
+        store(&j, "daily_cardiovascular_age", &cva.to_string(), tz).unwrap();
         let hr = json!({ "data": [
             { "bpm": 61, "source": "awake", "timestamp": "2026-12-07T15:00:00+00:00" },
             { "bpm": 75, "source": "awake", "timestamp": "2026-12-07T15:05:00+00:00" },
@@ -1180,6 +1185,7 @@ mod tests {
         assert_eq!(d0["sleep"]["score"], 79.0, "revised score wins");
         assert_eq!(d0["readiness"]["score"], 84.0);
         assert_eq!(d0["activity"]["steps"], 9123.0);
+        assert_eq!(v["trends"]["vascular_age"][0][1], 31.0, "{}", v["trends"]);
         assert_eq!(d0["activity"]["distance_m"], 7100.0);
         assert_eq!(d0["activity"]["partial"], true);
         assert_eq!(d0["sleep"]["lowest_hr"], 52.0);

@@ -407,6 +407,7 @@ object OuraCloud {
         Item("daily_resilience", false, Kind.Daily),
         Item("daily_spo2", false, Kind.Daily),
         Item("vo2_max", false, Kind.Daily, listOf("vO2_max", "vo2_max")),
+        Item("daily_cardiovascular_age", false, Kind.Daily),
         Item("workout", false, Kind.Daily),
         Item("rest_mode_period", false, Kind.Daily),
         Item("heartrate", false, Kind.Stream),
@@ -527,6 +528,7 @@ object OuraCloud {
         "daily_resilience" -> "Resilience"
         "daily_spo2" -> "Blood oxygen"
         "vo2_max" -> "VO₂ max"
+        "daily_cardiovascular_age" -> "Cardiovascular age"
         "workout" -> "Workouts"
         "rest_mode_period" -> "Rest mode"
         "heartrate" -> "Heart rate"

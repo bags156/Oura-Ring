@@ -40,7 +40,9 @@ import io.github.bags156.oura.data.num
 import io.github.bags156.oura.data.obj
 import io.github.bags156.oura.data.objects
 import io.github.bags156.oura.data.str
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 fun radarLabel(status: String?): String = when (status) {
     "attention" -> "Worth attention"
@@ -238,4 +240,82 @@ fun BloodPressureDialog(onDismiss: () -> Unit, onSave: (Double, Double) -> Unit)
         confirmButton = { TextButton(onClick = { if (s != null && d != null) onSave(s, d) }, enabled = s != null && d != null) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+/** Health tab card: cardiovascular age. */
+@Composable
+fun CardioAgeCard(nav: Nav, view: AppView) {
+    val c = view.j.obj("cardio_age") ?: return
+    SectionTitle("Cardiovascular age", action = "Details") { nav.push(Screen.CardioAge) }
+    Card(onClick = { nav.push(Screen.CardioAge) }) {
+        if (c.bool("available")) {
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(Fmt.int(c.num("age")), style = MaterialTheme.typography.headlineMedium, color = Palette.Heart)
+                Text("  years", color = Palette.TextDim, modifier = Modifier.padding(bottom = 4.dp))
+            }
+            Note(cardioAgeCompare(c) ?: if (c.str("source") == "oura") "Oura's latest estimate from your history." else "From the shape of your pulse overnight.")
+        } else {
+            Text("Building", style = MaterialTheme.typography.titleMedium)
+            Note(if (c.bool("recording")) "Needs 3 nights of pulse-shape readings." else "Turn on Pulse shape in the ring's measurement settings.")
+        }
+    }
+}
+
+private fun cardioAgeCompare(c: JSONObject?): String? {
+    val age = c.num("age") ?: return null
+    val real = c.num("chronological")?.takeIf { it > 0 } ?: return null
+    val d = (age - real).roundToInt()
+    return when {
+        d <= -2 -> "${-d} years younger than your age"
+        d >= 2 -> "$d years older than your age"
+        else -> "In line with your age"
+    }
+}
+
+@Composable
+fun CardioAgeScreen(nav: Nav, view: AppView?) {
+    val c = view?.j?.obj("cardio_age")
+    DetailScaffold("Cardiovascular age", onBack = { nav.pop() }) {
+        item {
+            if (c.bool("available")) {
+                Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(vertical = 10.dp)) {
+                    Text(Fmt.int(c.num("age")), style = MaterialTheme.typography.headlineLarge, color = Palette.Heart)
+                    Text("  years", color = Palette.TextDim, modifier = Modifier.padding(bottom = 6.dp))
+                }
+                cardioAgeCompare(c)?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+            } else {
+                Text("Building", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(vertical = 10.dp))
+            }
+            Note("How old your arteries behave, judged from how your pulse wave is shaped. Stiffer arteries send the pulse's reflection back sooner, which changes its shape.")
+        }
+        val series = view?.trend("vascular_age")?.takeLast(90) ?: emptyList()
+        if (series.size >= 2) {
+            item {
+                SectionTitle("Over time")
+                Card {
+                    LineChart(series.mapIndexed { i, p -> i.toDouble() to p.second }, Palette.Heart, height = 90.dp, dots = true)
+                    Note("${Fmt.shortDate(series.first().first)} – ${Fmt.shortDate(series.last().first)}")
+                }
+            }
+        }
+        item {
+            SectionTitle("How it's worked out")
+            Card {
+                when {
+                    c.str("source") == "oura" -> Note("This is Oura's estimate from your account. Once the ring is paired with this app and Pulse shape is on, the app makes its own.")
+                    else -> {
+                        Note("With Pulse shape on, the ring records a few 10-second pulse waveforms each night. The app finds the five waves of each beat's second derivative and turns their aging index into years, using the published relation from Takazawa et al. (Hypertension, 1998).")
+                        Note(
+                            if (c.bool("anchored")) "Lined up with your Oura history's cardiovascular age, then it follows how your pulse shape changes."
+                            else "Not yet lined up with an Oura value, so treat the number as rough. If your Oura history has cardiovascular age, it lines up automatically.",
+                        )
+                        c.obj("oura_latest")?.let { o -> KeyValue("Oura's last value", "${Fmt.int(o.num("age"))} years") }
+                        c.num("nights")?.let { KeyValue("Nights in the last two weeks", Fmt.int(it)) }
+                    }
+                }
+            }
+            Note("Not a medical test. Regular aerobic exercise, not smoking, and keeping blood pressure, cholesterol and blood sugar in range are what keep arteries young.")
+            Spacer(Modifier.height(24.dp))
+        }
+    }
 }

@@ -237,6 +237,7 @@ enum Kind {
     DailyResilience,
     DailySpo2,
     Vo2Max,
+    CardioAge,
     Workout,
     Trends,
 }
@@ -264,6 +265,8 @@ fn kind_of(name: &str, header_keys: &[String]) -> Option<Kind> {
         Kind::DailySpo2
     } else if stem.starts_with("vo2max") {
         Kind::Vo2Max
+    } else if stem.starts_with("dailycardiovascularage") || stem.starts_with("cardiovascularage") {
+        Kind::CardioAge
     } else if stem == "workout" || stem == "workouts" {
         Kind::Workout
     } else if header_keys.iter().any(|h| h == "date")
@@ -593,6 +596,11 @@ impl Builder {
                     num(&r, &["vo2max", "vo2maxvalue"]).filter(|v| (10.0..=90.0).contains(v))
                 {
                     self.day(d).oura.insert("vo2max".into(), v);
+                }
+            }
+            Kind::CardioAge => {
+                if let Some(v) = num(&r, &["vascularage", "vascular_age"]).filter(|v| (15.0..=100.0).contains(v)) {
+                    self.day(d).oura.insert("vascular_age".into(), v);
                 }
             }
             Kind::Workout => {
