@@ -7,7 +7,7 @@ A better-looking way to see your **Oura Ring 5** data (also Gen 3 and Ring 4). I
 
 You can switch between them under Ring → Oura account.
 
-On your home screen, the [Launcher](https://github.com/bags156/Launcher)'s "Your apps" block can show today's readiness from this app, in either mode. The app shares only that score and its label, only with the launcher (checked by its package and signing key), and only on the phone. Demo data is never shared.
+On your home screen, the [Launcher](https://github.com/bags156/Launcher)'s "Your apps" block can show today's readiness, sleep, activity and steps from this app, in either mode. The app shares only those numbers and a short note for each (a label, the night's total sleep, active calories, the step goal), only with the launcher (checked by its package and signing key), and only on the phone. Demo data is never shared.
 
 It builds on [open_oura](https://github.com/Th0rgal/open_oura) and [open_health](https://github.com/Th0rgal/open_health) (MIT). Those projects reverse-engineered the ring's Bluetooth protocol and confirmed pairing, auth and data sync on a real Ring 5. This app adds an Android Bluetooth layer, a Readiness / Sleep / Activity scoring engine, daytime stress, workouts, tags, Health Connect export and a full Compose UI.
 
