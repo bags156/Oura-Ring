@@ -133,7 +133,11 @@ fun LabsScreen(nav: Nav, view: AppView?) {
     var adding by remember { mutableStateOf(false) }
     DetailScaffold("Lab results", onBack = { nav.pop() }, actions = { TextButton(onClick = { adding = true }) { Text("Add", color = Palette.Readiness) } }) {
         item {
-            Note("Ranges are typical adult reference ranges. Your lab prints its own range on the report, and that's the one to go by.")
+            Note(
+                "Ranges are typical adult reference ranges" +
+                    (if (labs.bool("sex_known")) ", for your sex where they differ. " else ". Set your sex in your profile for the right HDL, hemoglobin, ferritin and creatinine ranges. ") +
+                    "Your lab prints its own range on the report, and that's the one to go by.",
+            )
         }
         if (markers.isEmpty()) {
             item {
@@ -205,7 +209,7 @@ fun LabMarkerScreen(nav: Nav, view: AppView?, key: String) {
                     if (i > 0) HorizontalDivider(color = Palette.Line)
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(dateOf(h.optLong("unix")), modifier = Modifier.weight(1f))
-                        Text("${fmtLab(h.num("value"))} ${m.optString("unit")}", color = labColor(h.str("status")))
+                        Text("${fmtLab(h.num("value"))} ${h.optString("unit").ifBlank { m.optString("unit") }}", color = labColor(h.str("status")))
                         TextButton(onClick = { scope.launch { Actions.deleteMeasure(h.optLong("id")) } }) { Text("Delete", color = Palette.TextDim) }
                     }
                 }
@@ -217,9 +221,13 @@ fun LabMarkerScreen(nav: Nav, view: AppView?, key: String) {
 @Composable
 fun AddLabDialog(catalog: List<JSONObject>, onDismiss: () -> Unit, onSave: (String, String, Double, Long) -> Unit) {
     var key by remember { mutableStateOf<String?>(null) }
+    var unit by remember { mutableStateOf<String?>(null) }
     var value by remember { mutableStateOf("") }
     var date by remember { mutableStateOf(LocalDate.now().toString()) }
     val marker = catalog.firstOrNull { it.optString("key") == key }
+    val units = marker?.optJSONArray("units")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) } } ?: emptyList()
+    val chosen = units.firstOrNull { it.optString("unit") == unit } ?: units.firstOrNull()
+    val chosenUnit = chosen?.optString("unit") ?: marker?.optString("unit") ?: ""
     val v = value.replace(',', '.').toDoubleOrNull()?.takeIf { it >= 0 }
     val day = runCatching { LocalDate.parse(date.trim()) }.getOrNull()?.takeIf { !it.isAfter(LocalDate.now()) }
     AlertDialog(
@@ -231,17 +239,29 @@ fun AddLabDialog(catalog: List<JSONObject>, onDismiss: () -> Unit, onSave: (Stri
                     for ((group, items) in catalog.groupBy { it.optString("group") }) {
                         Text(group, style = MaterialTheme.typography.labelMedium, color = Palette.TextDim)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            for (c in items) Pill(c.optString("label"), Palette.Text) { key = c.optString("key") }
+                            for (c in items) Pill(c.optString("label"), Palette.Text) { key = c.optString("key"); unit = null }
                         }
                     }
                 } else {
+                    if (units.size > 1) {
+                        Text("Unit on your report", style = MaterialTheme.typography.labelMedium, color = Palette.TextDim)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (u in units) {
+                                val name = u.optString("unit")
+                                Pill(name, if (name == chosenUnit) Palette.Readiness else Palette.TextDim) { unit = name }
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value, { value = it.filter { c -> c.isDigit() || c == '.' || c == ',' }.take(8) },
-                        label = { Text("Value (${marker.optString("unit")})") }, singleLine = true,
+                        label = { Text("Value ($chosenUnit)") }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     )
                     OutlinedTextField(date, { date = it.take(10) }, label = { Text("Test date (YYYY-MM-DD)") }, singleLine = true, isError = day == null)
-                    Note("Typical range: ${marker.optString("range")}. Use the unit shown; convert if your report uses another.")
+                    Note(
+                        "Typical range: ${chosen?.optString("range") ?: marker.optString("range")}." +
+                            if (units.size > 1) " These units don't convert exactly, so pick the one on your report." else " Use the unit shown; convert if your report uses another.",
+                    )
                     TextButton(onClick = { key = null }) { Text("Pick another marker", color = Palette.TextDim) }
                 }
             }
@@ -251,7 +271,7 @@ fun AddLabDialog(catalog: List<JSONObject>, onDismiss: () -> Unit, onSave: (Stri
                 enabled = marker != null && v != null && day != null,
                 onClick = {
                     if (marker != null && v != null && day != null) {
-                        onSave(marker.optString("key"), marker.optString("unit"), v, day.atTime(12, 0).atZone(ZoneId.systemDefault()).toEpochSecond())
+                        onSave(marker.optString("key"), chosenUnit, v, day.atTime(12, 0).atZone(ZoneId.systemDefault()).toEpochSecond())
                     }
                 },
             ) { Text("Save") }

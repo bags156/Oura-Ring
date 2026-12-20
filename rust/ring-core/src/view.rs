@@ -1556,7 +1556,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         &cva_raw.iter().take(14).map(|x| x.1).collect::<Vec<_>>(),
         &oura_cva.iter().rev().take(12).map(|x| x.1).collect::<Vec<_>>(),
     );
-    let cva_of = |d: i64| cva_raw.iter().find(|x| x.0 == d).map(|x| x.1 + cva_offset.unwrap_or(0.0));
+    let cva_of = |d: i64| cva_offset.and_then(|off| cva_raw.iter().find(|x| x.0 == d).map(|x| x.1 + off));
 
     // activity + stress, by local calendar day
     let sleep_windows: Vec<(f64, f64)> =
@@ -2376,28 +2376,37 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         _ => (None, None),
     };
     let cardio_age = {
-        let recent: Vec<f64> = cva_raw.iter().filter(|x| x.0 > today - 14).map(|x| x.1 + cva_offset.unwrap_or(0.0)).collect();
+        // shown only once lined up with an Oura value, and as a range: the method is
+        // a population relation (r = 0.80), so a single number would overstate it
+        let recent: Vec<f64> = cva_raw.iter().filter(|x| x.0 > today - 14).map(|x| x.1).collect();
         let latest_oura = oura_cva.last().map(|x| json!({ "day": x.0, "age": x.1 }));
-        if recent.len() >= 3 {
-            json!({
-                "available": true,
-                "source": "app",
-                "age": median(&recent).map(f64::round),
-                "nights": recent.len(),
-                "anchored": cva_offset.is_some(),
-                "chronological": age.round(),
-                "oura_latest": latest_oura,
-            })
-        } else {
-            json!({
+        match (cva_offset, recent.len() >= 3) {
+            (Some(off), true) => {
+                let (mid, low, high) = crate::cva::range(&recent, off).unwrap_or_default();
+                json!({
+                    "available": true,
+                    "source": "app",
+                    "experimental": true,
+                    "age": mid,
+                    "low": low,
+                    "high": high,
+                    "nights": recent.len(),
+                    "anchored": true,
+                    "chronological": age.round(),
+                    "oura_latest": latest_oura,
+                })
+            }
+            (anchor, enough) => json!({
                 "available": false,
                 "source": "app",
+                "experimental": true,
                 "nights": recent.len(),
                 "needed": 3,
+                "waiting_for_oura": enough && anchor.is_none(),
                 "recording": !cva_records.is_empty(),
                 "chronological": age.round(),
                 "oura_latest": latest_oura,
-            })
+            }),
         }
     };
     Ok(json!({

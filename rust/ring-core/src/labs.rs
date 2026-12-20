@@ -23,6 +23,8 @@ const fn m(key: &'static str, label: &'static str, unit: &'static str, group: &'
     Marker { key, label, unit, group, low, high }
 }
 
+/// Default ranges. Markers whose range differs for men and women are listed in
+/// [`by_sex`] (these defaults are then the span of both, for when sex isn't known).
 pub const MARKERS: &[Marker] = &[
     m("ldl", "LDL cholesterol", "mg/dL", "Heart", None, Some(99.0)),
     m("hdl", "HDL cholesterol", "mg/dL", "Heart", Some(40.0), None),
@@ -36,40 +38,76 @@ pub const MARKERS: &[Marker] = &[
     m("insulin", "Fasting insulin", "µIU/mL", "Metabolic", Some(2.6), Some(24.9)),
     m("alt", "ALT", "U/L", "Liver & kidney", None, Some(44.0)),
     m("ast", "AST", "U/L", "Liver & kidney", None, Some(40.0)),
-    m("creatinine", "Creatinine", "mg/dL", "Liver & kidney", Some(0.6), Some(1.3)),
+    m("creatinine", "Creatinine", "mg/dL", "Liver & kidney", Some(0.59), Some(1.35)),
     m("egfr", "eGFR", "mL/min/1.73m²", "Liver & kidney", Some(60.0), None),
-    m("hemoglobin", "Hemoglobin", "g/dL", "Blood & hormones", Some(12.0), Some(17.5)),
-    m("ferritin", "Ferritin", "ng/mL", "Blood & hormones", Some(30.0), Some(300.0)),
+    m("hemoglobin", "Hemoglobin", "g/dL", "Blood & hormones", Some(11.6), Some(16.6)),
+    m("ferritin", "Ferritin", "ng/mL", "Blood & hormones", Some(11.0), Some(336.0)),
     m("vitd", "Vitamin D (25-OH)", "ng/mL", "Blood & hormones", Some(30.0), Some(100.0)),
     m("tsh", "TSH", "mIU/L", "Blood & hormones", Some(0.4), Some(4.5)),
 ];
+
+/// Sex-specific ranges `(men, women)`: HDL per the AHA/NCEP cut-offs, the rest
+/// Mayo Clinic Laboratories' adult reference ranges.
+fn by_sex(key: &str) -> Option<((Option<f64>, Option<f64>), (Option<f64>, Option<f64>))> {
+    Some(match key {
+        "hdl" => ((Some(40.0), None), (Some(50.0), None)),
+        "creatinine" => ((Some(0.74), Some(1.35)), (Some(0.59), Some(1.04))),
+        "hemoglobin" => ((Some(13.2), Some(16.6)), (Some(11.6), Some(15.0))),
+        "ferritin" => ((Some(24.0), Some(336.0)), (Some(11.0), Some(307.0))),
+        _ => return None,
+    })
+}
+
+/// Other units a marker can be entered in, with their range. Lp(a) is reported
+/// either by mass (mg/dL) or by particle count (nmol/L); the two don't convert
+/// exactly, so each keeps its own cut-off (30 mg/dL, 75 nmol/L).
+fn alt_units(key: &str) -> &'static [(&'static str, Option<f64>, Option<f64>)] {
+    match key {
+        "lpa" => &[("nmol/L", None, Some(74.0))],
+        _ => &[],
+    }
+}
 
 pub fn marker(key: &str) -> Option<&'static Marker> {
     MARKERS.iter().find(|m| m.key == key)
 }
 
-fn range_text(m: &Marker) -> String {
+/// `(low, high, unit)` for a marker, a unit it was entered in and your sex
+/// (`Some(true)` = female, `None` = unknown).
+pub fn range(m: &Marker, unit: &str, female: Option<bool>) -> (Option<f64>, Option<f64>, &'static str) {
+    if let Some(&(u, l, h)) = alt_units(m.key).iter().find(|(u, _, _)| *u == unit) {
+        return (l, h, u);
+    }
+    match (by_sex(m.key), female) {
+        (Some((men, _)), Some(false)) => (men.0, men.1, m.unit),
+        (Some((_, women)), Some(true)) => (women.0, women.1, m.unit),
+        _ => (m.low, m.high, m.unit),
+    }
+}
+
+fn range_text(low: Option<f64>, high: Option<f64>, unit: &str) -> String {
     let f = |x: f64| if x.fract() == 0.0 { format!("{x:.0}") } else { format!("{x}") };
-    match (m.low, m.high) {
-        (Some(l), Some(h)) => format!("{}–{} {}", f(l), f(h), m.unit),
-        (None, Some(h)) => format!("up to {} {}", f(h), m.unit),
-        (Some(l), None) => format!("{} or more {}", f(l), m.unit),
+    match (low, high) {
+        (Some(l), Some(h)) => format!("{}–{} {}", f(l), f(h), unit),
+        (None, Some(h)) => format!("up to {} {}", f(h), unit),
+        (Some(l), None) => format!("{} or more {}", f(l), unit),
         _ => String::new(),
     }
 }
 
-fn status(m: &Marker, v: f64) -> &'static str {
-    if m.high.is_some_and(|h| v > h) {
+fn status(low: Option<f64>, high: Option<f64>, v: f64) -> &'static str {
+    if high.is_some_and(|h| v > h) {
         "high"
-    } else if m.low.is_some_and(|l| v < l) {
+    } else if low.is_some_and(|l| v < l) {
         "low"
     } else {
         "in_range"
     }
 }
 
-/// Lab results grouped by marker, newest value first in each.
-pub fn labs(rows: &[Measure]) -> Value {
+/// Lab results grouped by marker. Ranges follow the unit of each result and, where
+/// they differ, your sex (`female`: `None` when unknown).
+pub fn labs(rows: &[Measure], female: Option<bool>) -> Value {
     let mut out = Vec::new();
     for mk in MARKERS {
         let kind = format!("lab:{}", mk.key);
@@ -78,28 +116,44 @@ pub fn labs(rows: &[Measure]) -> Value {
             continue;
         }
         hist.sort_by_key(|r| r.unix);
+        let unit_of = |r: &Measure| if r.unit.is_empty() { mk.unit.to_string() } else { r.unit.clone() };
         let last = hist[hist.len() - 1];
-        let prev = (hist.len() >= 2).then(|| hist[hist.len() - 2]);
+        let (lo, hi, unit) = range(mk, &unit_of(last), female);
+        // change only between results in the same unit
+        let prev = hist[..hist.len() - 1].iter().rev().find(|r| unit_of(r) == unit_of(last)).copied();
         out.push(json!({
             "key": mk.key,
             "label": mk.label,
-            "unit": mk.unit,
+            "unit": unit,
             "group": mk.group,
-            "range": range_text(mk),
+            "range": range_text(lo, hi, unit),
+            "sex_specific": by_sex(mk.key).is_some() && female.is_some(),
             "latest": last.value,
             "unix": last.unix,
-            "status": status(mk, last.value),
+            "status": status(lo, hi, last.value),
             "previous": prev.map(|p| p.value),
             "change": prev.map(|p| ((last.value - p.value) * 100.0).round() / 100.0),
-            "history": hist.iter().map(|r| json!({ "id": r.id, "unix": r.unix, "value": r.value, "status": status(mk, r.value) })).collect::<Vec<_>>(),
+            "history": hist
+                .iter()
+                .map(|r| {
+                    let (l, h, u) = range(mk, &unit_of(r), female);
+                    json!({ "id": r.id, "unix": r.unix, "value": r.value, "unit": u, "status": status(l, h, r.value) })
+                })
+                .collect::<Vec<_>>(),
         }));
     }
     let catalog: Vec<Value> = MARKERS
         .iter()
-        .map(|m| json!({ "key": m.key, "label": m.label, "unit": m.unit, "group": m.group, "range": range_text(m) }))
+        .map(|m| {
+            let (lo, hi, u) = range(m, m.unit, female);
+            let units: Vec<Value> = std::iter::once(json!({ "unit": m.unit, "range": range_text(lo, hi, u) }))
+                .chain(alt_units(m.key).iter().map(|(u, l, h)| json!({ "unit": u, "range": range_text(*l, *h, u) })))
+                .collect();
+            json!({ "key": m.key, "label": m.label, "unit": m.unit, "group": m.group, "range": range_text(lo, hi, u), "units": units })
+        })
         .collect();
     let flagged = out.iter().filter(|v| v["status"] != "in_range").count();
-    json!({ "markers": out, "catalog": catalog, "flagged": flagged })
+    json!({ "markers": out, "catalog": catalog, "flagged": flagged, "sex_known": female.is_some() })
 }
 
 /// Glucose over the last 14 days. `meals` are `(unix, label)` of tags that mention a
@@ -195,7 +249,7 @@ mod tests {
     #[test]
     fn labs_take_the_latest_value_and_flag_it() {
         let rows = vec![lab("lab:ldl", 100, 132.0), lab("lab:ldl", 200, 118.0), lab("lab:vitd", 200, 24.0), lab("lab:hdl", 200, 55.0)];
-        let v = labs(&rows);
+        let v = labs(&rows, None);
         let ms = v["markers"].as_array().unwrap();
         let ldl = ms.iter().find(|m| m["key"] == "ldl").unwrap();
         assert_eq!(ldl["latest"], 118.0);
@@ -206,9 +260,32 @@ mod tests {
         assert_eq!(d["status"], "low");
         assert_eq!(ms.iter().find(|m| m["key"] == "hdl").unwrap()["status"], "in_range");
         assert_eq!(v["flagged"], 2);
-        assert_eq!(status(marker("hba1c").unwrap(), 5.6), "in_range");
-        assert_eq!(status(marker("hba1c").unwrap(), 5.7), "high");
-        assert_eq!(status(marker("ldl").unwrap(), 99.0), "in_range");
+        let st = |key: &str, v: f64, female: Option<bool>| {
+            let (l, h, _) = range(marker(key).unwrap(), marker(key).unwrap().unit, female);
+            status(l, h, v)
+        };
+        assert_eq!(st("hba1c", 5.6, None), "in_range");
+        assert_eq!(st("hba1c", 5.7, None), "high");
+        assert_eq!(st("ldl", 99.0, None), "in_range");
+        // sex-specific ranges
+        assert_eq!(st("hdl", 45.0, Some(false)), "in_range");
+        assert_eq!(st("hdl", 45.0, Some(true)), "low");
+        assert_eq!(st("hemoglobin", 12.5, Some(false)), "low");
+        assert_eq!(st("hemoglobin", 12.5, Some(true)), "in_range");
+        let men = labs(&rows, Some(false));
+        assert_eq!(men["markers"].as_array().unwrap().iter().find(|m| m["key"] == "hdl").unwrap()["sex_specific"], true);
+        // Lp(a) in nmol/L uses its own cut-off, and change isn't computed across units
+        let lpa = vec![
+            Measure { id: 1, unix: 100, kind: "lab:lpa".into(), value: 25.0, unit: "mg/dL".into(), ..Default::default() },
+            Measure { id: 2, unix: 200, kind: "lab:lpa".into(), value: 60.0, unit: "nmol/L".into(), ..Default::default() },
+        ];
+        let v2 = labs(&lpa, None);
+        let m = &v2["markers"][0];
+        assert_eq!(m["unit"], "nmol/L");
+        assert_eq!(m["status"], "in_range");
+        assert_eq!(m["range"], "up to 74 nmol/L");
+        assert!(m["change"].is_null());
+        assert_eq!(v2["catalog"][5]["units"].as_array().unwrap().len(), 2);
     }
 
     #[test]
