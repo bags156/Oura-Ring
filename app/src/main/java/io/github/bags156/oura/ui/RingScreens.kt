@@ -139,6 +139,9 @@ fun RingScreen(nav: Nav, view: AppView?) {
                 }
             }
         }
+        // The way back to the Oura app: sign in to your Oura account instead of pairing the ring.
+        item { SectionTitle("Data source") }
+        item { MenuRow(AppIcons.Ring, "Oura account", "Use with the Oura app instead: sign in to read your Oura scores") { nav.push(Screen.OuraAccount) } }
         item { SectionTitle("Ring") }
         item { MenuRow(AppIcons.Search, "Find my ring", "Signal strength to the ring or its case") { nav.push(Screen.Locate) } }
         if (paired) item { MenuRow(AppIcons.Heart, "Measurements", "Daytime heart rate, SpO₂, steps, workout HR") { nav.push(Screen.Features) } }
