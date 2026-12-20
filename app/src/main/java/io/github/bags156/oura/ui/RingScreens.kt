@@ -253,7 +253,7 @@ fun FeaturesScreen(nav: Nav) {
             }
         }
         item {
-            Note("Daytime heart rate powers daytime stress and the heart-rate chart. Blood oxygen is measured overnight. Workout heart rate makes the ring sample faster while you exercise. All of these cost some battery.")
+            Note("Daytime heart rate powers daytime stress and the heart-rate chart. Blood oxygen is measured overnight. Workout heart rate makes the ring sample faster while you exercise. Pulse shape records a few short pulse waveforms each night for cardiovascular age. All of these cost some battery.")
         }
     }
 }

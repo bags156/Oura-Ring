@@ -101,6 +101,7 @@ fun HealthScreen(nav: Nav, view: AppView?) {
                 Note(vo2MethodText(view.fitness))
             }
         }
+        item { CardioAgeCard(nav, view) }
         // symptom radar
         item {
             val sy = view.symptoms

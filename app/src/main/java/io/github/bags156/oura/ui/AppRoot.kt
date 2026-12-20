@@ -53,6 +53,7 @@ sealed interface Screen {
     data object Labs : Screen
     data class LabMarker(val key: String) : Screen
     data object Glucose : Screen
+    data object CardioAge : Screen
     data object Profile : Screen
     data object Goals : Screen
     data object Data : Screen
@@ -202,6 +203,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
             Screen.Labs -> LabsScreen(nav, view)
             is Screen.LabMarker -> LabMarkerScreen(nav, view, top.key)
             Screen.Glucose -> GlucoseScreen(nav, view)
+            Screen.CardioAge -> CardioAgeScreen(nav, view)
             Screen.Profile -> ProfileScreen(nav)
             Screen.Goals -> GoalsScreen(nav, view)
             Screen.Data -> DataScreen(nav)

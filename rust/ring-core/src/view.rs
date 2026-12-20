@@ -186,6 +186,10 @@ fn contributors_json(cs: &[Contributor]) -> Value {
 /// Per-minute MET keyed by absolute local minute index (local unix / 60).
 type MetMinutes = BTreeMap<i64, f64>;
 
+/// Ring 5's raw pulse-waveform sampling rate (open_oura's measurement: about
+/// 1,500 samples in a 10-second burst).
+const CVA_FS: f64 = 140.0;
+
 /// Daytime beats: `(unix, ibi_ms list)` per packet (good-quality beats only).
 type BeatPackets = Vec<(f64, Vec<f64>)>;
 
@@ -443,6 +447,20 @@ fn load_spo2(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_uni
         }
     }
     out
+}
+
+/// Raw pulse-waveform records (`cva_raw_ppg_data`) as `(unix, body)`.
+fn load_cva(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_unix: f64) -> Vec<(f64, Vec<u8>)> {
+    let Ok(mut st) = conn.prepare("SELECT ring_timestamp, captured_unix, body FROM events WHERE name = 'cva_raw_ppg_data'") else {
+        return vec![];
+    };
+    let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))) else {
+        return vec![];
+    };
+    rows.flatten()
+        .map(|(ds, cu, body)| (clock.unix_s(ds, cu), body))
+        .filter(|(t, _)| plausible(*t, now) && *t >= since_unix)
+        .collect()
 }
 
 fn load_gait_times(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_unix: f64) -> Vec<f64> {
@@ -1354,6 +1372,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     let motion30 = load_motion30(&conn, &clock, now, since);
     let gait = load_gait_times(&conn, &clock, now, since);
     let spo2_samples = load_spo2(&conn, &clock, now, now - 45.0 * 86_400.0);
+    let cva_records = load_cva(&conn, &clock, now, now - 60.0 * 86_400.0);
     // battery readings the app stores on each connection (the ring's own debug_data
     // battery log feeds the summary's history; merge both)
     let app_battery: Vec<(f64, f64)> = conn
@@ -1512,6 +1531,32 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         .collect();
     let bdi_scale = crate::breathing::anchor(&app_raw, &oura_bdi);
     let bdi_of = |d: i64| breath_nights.get(&d).and_then(|b| b.raw()).map(|r| r * bdi_scale.unwrap_or(1.0));
+
+    // cardiovascular age from overnight pulse-shape bursts (needs the ring's cva_ppg
+    // feature), lined up with your Oura history's cardiovascular age when there is one
+    let cva_nights: BTreeMap<i64, (f64, usize)> = if cva_records.is_empty() {
+        BTreeMap::new()
+    } else {
+        let bursts = crate::cva::bursts(&cva_records);
+        main_by_day
+            .iter()
+            .filter_map(|(&d, &i)| {
+                let (s0, e0) = (nights[i].start_unix, nights[i].end_unix);
+                let mine: Vec<(f64, Vec<f64>)> = bursts.iter().filter(|(t, _)| *t >= s0 && *t <= e0).cloned().collect();
+                crate::cva::night(&mine, CVA_FS).map(|r| (d, r))
+            })
+            .collect()
+    };
+    let cva_raw: Vec<(i64, f64)> = cva_nights.iter().map(|(d, (agi, _))| (*d, crate::cva::age_of(*agi))).collect();
+    let oura_cva: Vec<(i64, f64)> = imported
+        .iter()
+        .filter_map(|d| d.oura.get("vascular_age").map(|v| (d.day, *v)))
+        .collect();
+    let cva_offset = crate::cva::anchor_offset(
+        &cva_raw.iter().take(14).map(|x| x.1).collect::<Vec<_>>(),
+        &oura_cva.iter().rev().take(12).map(|x| x.1).collect::<Vec<_>>(),
+    );
+    let cva_of = |d: i64| cva_raw.iter().find(|x| x.0 == d).map(|x| x.1 + cva_offset.unwrap_or(0.0));
 
     // activity + stress, by local calendar day
     let sleep_windows: Vec<(f64, f64)> =
@@ -2034,6 +2079,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         push("temp_dev", &ymd, d.temp_dev);
         push("breath", &ymd, d.breath);
         push("bdi", &ymd, o("bdi"));
+        push("vascular_age", &ymd, o("vascular_age"));
         push("total_sleep_min", &ymd, d.total_sleep_min);
         push("deep_min", &ymd, d.deep_min);
         push("rem_min", &ymd, d.rem_min);
@@ -2062,6 +2108,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
             push("spo2", &ymd, n.spo2);
             push("breath", &ymd, n.breath);
             push("bdi", &ymd, bdi_of(day));
+            push("vascular_age", &ymd, cva_of(day));
             push(
                 "total_sleep_min",
                 &ymd,
@@ -2328,6 +2375,31 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         (Some(p), None) => (Some(p), None),
         _ => (None, None),
     };
+    let cardio_age = {
+        let recent: Vec<f64> = cva_raw.iter().filter(|x| x.0 > today - 14).map(|x| x.1 + cva_offset.unwrap_or(0.0)).collect();
+        let latest_oura = oura_cva.last().map(|x| json!({ "day": x.0, "age": x.1 }));
+        if recent.len() >= 3 {
+            json!({
+                "available": true,
+                "source": "app",
+                "age": median(&recent).map(f64::round),
+                "nights": recent.len(),
+                "anchored": cva_offset.is_some(),
+                "chronological": age.round(),
+                "oura_latest": latest_oura,
+            })
+        } else {
+            json!({
+                "available": false,
+                "source": "app",
+                "nights": recent.len(),
+                "needed": 3,
+                "recording": !cva_records.is_empty(),
+                "chronological": age.round(),
+                "oura_latest": latest_oura,
+            })
+        }
+    };
     Ok(json!({
         "has_data": !days_json.is_empty(),
         "generated_at": now,
@@ -2371,6 +2443,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         },
         "sleep_debt": summary["sleep_debt"],
         "symptoms": summary["symptoms"],
+        "cardio_age": cardio_age,
         "breathing_meta": {
             "app_nights": app_raw.len(),
             "anchored": bdi_scale.is_some(),
