@@ -32,8 +32,8 @@ class DaySignalsTest {
         val rows = DaySignals.of(view(d), "2026-12-19").associateBy { it.id }
         assertEquals("Goal met", rows.getValue("steps").detail)
         assertEquals(1.0, rows.getValue("steps").progress!!, 1e-9)
-        assertEquals("attention", rows.getValue("sleep").state)
-        // A low activity score isn't flagged: it fills in through the day.
+        // Low scores aren't alarms.
+        assertEquals("ok", rows.getValue("sleep").state)
         assertEquals("ok", rows.getValue("activity").state)
     }
 

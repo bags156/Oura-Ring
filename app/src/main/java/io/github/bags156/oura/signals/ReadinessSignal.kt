@@ -22,9 +22,8 @@ data class ReadinessSignal(val value: String, val detail: String?, val state: St
                 label != null -> label
                 else -> day.sleep?.score?.score?.let { "Sleep $it" }
             }
-            // Oura's "Pay attention" band; everything else is a normal day.
-            val low = label.equals("Pay attention", ignoreCase = true) || score < 60
-            return ReadinessSignal(score.toString(), detail, if (low) "attention" else "ok", score.coerceIn(0, 100) / 100.0)
+            // A low score is information, not an alarm: the launcher keeps red for things to fix.
+            return ReadinessSignal(score.toString(), detail, "ok", score.coerceIn(0, 100) / 100.0)
         }
     }
 }

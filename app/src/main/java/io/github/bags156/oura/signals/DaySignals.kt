@@ -24,18 +24,17 @@ object DaySignals {
         return listOf(
             DaySignal(ReadinessSignal.ID, ReadinessSignal.TITLE, readiness.value, readiness.detail, readiness.state, readiness.progress),
             // Sleep: the night's total is more telling than a second "Good".
-            score("sleep", "Sleep", sleep?.score, sleep?.totalMin?.let(::duration), flagLow = true),
-            // Activity builds through the day, so a low score early on isn't a warning.
-            score("activity", "Activity", day?.activity?.score, day?.activity?.activeKcal?.let { "${it.roundToInt()} cal" }, flagLow = false),
+            score("sleep", "Sleep", sleep?.score, sleep?.totalMin?.let(::duration)),
+            score("activity", "Activity", day?.activity?.score, day?.activity?.activeKcal?.let { "${it.roundToInt()} cal" }),
             steps(day?.activity),
         )
     }
 
-    private fun score(id: String, title: String, s: Score?, detail: String?, flagLow: Boolean): DaySignal {
+    /** Low scores aren't marked: the launcher keeps red for things to fix, like an unlocked car. */
+    private fun score(id: String, title: String, s: Score?, detail: String?): DaySignal {
         val score = s?.score ?: return DaySignal(id, title, "—", NOT_YET, "idle", null)
         val label = s.label?.trim()?.takeIf { it.isNotEmpty() }
-        val low = flagLow && (label.equals("Pay attention", ignoreCase = true) || score < 60)
-        return DaySignal(id, title, score.toString(), detail ?: label, if (low) "attention" else "ok", score.coerceIn(0, 100) / 100.0)
+        return DaySignal(id, title, score.toString(), detail ?: label, "ok", score.coerceIn(0, 100) / 100.0)
     }
 
     private fun steps(a: ActivityView?): DaySignal {
