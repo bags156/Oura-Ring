@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity() {
             "trends" -> nav.push(Screen.Trends(i.getStringExtra("metric") ?: "readiness"))
             "resilience" -> nav.push(Screen.Resilience)
             "symptoms" -> nav.push(Screen.Symptoms)
+            "radar" -> nav.push(Screen.HealthRadar)
             "profile" -> nav.push(Screen.Profile)
             "goals" -> nav.push(Screen.Goals)
             "data" -> nav.push(Screen.Data)

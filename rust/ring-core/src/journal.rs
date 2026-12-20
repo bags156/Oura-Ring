@@ -68,6 +68,18 @@ CREATE TABLE IF NOT EXISTS oura_nights (
     day INTEGER PRIMARY KEY,
     json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS measures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    unix INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    value REAL NOT NULL,
+    value2 REAL,
+    unit TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    note TEXT NOT NULL DEFAULT '',
+    UNIQUE (kind, unix, source)
+);
+CREATE INDEX IF NOT EXISTS measures_kind_unix ON measures (kind, unix);
 ";
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
@@ -87,7 +99,7 @@ pub fn add_tag(path: &str, unix: i64, tag: &str, note: &str) -> rusqlite::Result
 
 pub fn delete_row(path: &str, table: &str, id: i64) -> rusqlite::Result<()> {
     let table = match table {
-        "tags" | "workouts" | "spot_readings" => table,
+        "tags" | "workouts" | "spot_readings" | "measures" => table,
         _ => return Ok(()),
     };
     let c = open(path)?;
@@ -207,6 +219,84 @@ pub fn tags(path: &str) -> rusqlite::Result<Vec<Value>> {
         }))
     })?;
     rows.collect()
+}
+
+/// A measurement you enter or that arrives from another app: blood pressure
+/// (`bp`: value = systolic, value2 = diastolic), glucose (`glucose`, mg/dL) or a lab
+/// result (`lab:<key>`, e.g. `lab:ldl`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Measure {
+    pub id: i64,
+    pub unix: i64,
+    pub kind: String,
+    pub value: f64,
+    pub value2: Option<f64>,
+    pub unit: String,
+    pub source: String,
+    pub note: String,
+}
+
+impl Measure {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id, "unix": self.unix, "kind": self.kind, "value": self.value,
+            "value2": self.value2, "unit": self.unit, "source": self.source, "note": self.note,
+        })
+    }
+}
+
+/// Adds (or replaces, for the same kind, time and source) one measurement.
+pub fn add_measure(path: &str, m: &Measure) -> rusqlite::Result<i64> {
+    let c = open(path)?;
+    c.execute(
+        "INSERT OR REPLACE INTO measures (unix, kind, value, value2, unit, source, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![m.unix, m.kind.trim(), m.value, m.value2, m.unit, m.source, m.note.trim()],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Adds many measurements of one source in a single transaction (glucose imports).
+pub fn add_measures(path: &str, ms: &[Measure]) -> rusqlite::Result<usize> {
+    let mut c = open(path)?;
+    let tx = c.transaction()?;
+    let mut n = 0;
+    {
+        let mut st = tx.prepare(
+            "INSERT OR REPLACE INTO measures (unix, kind, value, value2, unit, source, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for m in ms {
+            n += st.execute(params![m.unix, m.kind, m.value, m.value2, m.unit, m.source, m.note])?;
+        }
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// Measurements whose kind starts with `kind_prefix`, since `since_unix`, oldest first.
+pub fn measures(path: &str, kind_prefix: &str, since_unix: i64) -> Vec<Measure> {
+    let Ok(c) = open(path) else { return vec![] };
+    let Ok(mut st) = c.prepare(
+        "SELECT id, unix, kind, value, value2, unit, source, note FROM measures
+         WHERE substr(kind, 1, length(?1)) = ?1 AND unix >= ?2 ORDER BY unix",
+    ) else {
+        return vec![];
+    };
+    st.query_map(params![kind_prefix, since_unix], |r| {
+        Ok(Measure {
+            id: r.get(0)?,
+            unix: r.get(1)?,
+            kind: r.get(2)?,
+            value: r.get(3)?,
+            value2: r.get(4)?,
+            unit: r.get(5)?,
+            source: r.get(6)?,
+            note: r.get(7)?,
+        })
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
 }
 
 pub fn add_spot_reading(path: &str, unix: i64, kind: &str, value: f64) -> rusqlite::Result<()> {

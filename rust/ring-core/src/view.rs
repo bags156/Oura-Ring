@@ -401,6 +401,50 @@ fn load_hrv5(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_uni
 
 /// Times of the ring's `real_step` gait packets (Oura's Real Steps input; recorded
 /// when the REAL_STEPS feature is on). Used only as a count per hour/day.
+/// Overnight blood oxygen `(unix, percent)` from Ring 5's `spo2_r_pi_event` R-ratios
+/// (same conversion as oura-summary). Samples in one event are spread over the gap
+/// to the next event, at most a minute.
+fn load_spo2(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_unix: f64) -> Vec<(f64, f64)> {
+    let Ok(mut st) = conn.prepare(
+        "SELECT ring_timestamp, captured_unix, decoded_json FROM events
+         WHERE name = 'spo2_r_pi_event' AND decoded_json IS NOT NULL",
+    ) else {
+        return vec![];
+    };
+    let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))) else {
+        return vec![];
+    };
+    let mut ev: Vec<(f64, Vec<f64>)> = rows
+        .flatten()
+        .filter_map(|(ds, cu, js)| {
+            let t = clock.unix_s(ds, cu);
+            if !plausible(t, now) || t < since_unix {
+                return None;
+            }
+            let v: Value = serde_json::from_str(&js).ok()?;
+            let pcts: Vec<f64> = v["r"]
+                .as_array()?
+                .iter()
+                .filter_map(|x| x.as_f64())
+                .filter(|&x| x > 0.0)
+                .map(|r| oura_analysis::ported::spo2::spo2_simple(r, 105.2, -5.1, -13.4).clamp(85.0, 100.0))
+                .collect();
+            (!pcts.is_empty()).then_some((t, pcts))
+        })
+        .collect();
+    ev.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    for i in 0..ev.len() {
+        let (t, ref p) = ev[i];
+        let gap = ev.get(i + 1).map(|n| n.0 - t).filter(|g| *g > 0.0).unwrap_or(60.0).min(60.0);
+        let step = gap / p.len() as f64;
+        for (k, v) in p.iter().enumerate() {
+            out.push((t + k as f64 * step, *v));
+        }
+    }
+    out
+}
+
 fn load_gait_times(conn: &rusqlite::Connection, clock: &RingClock, now: f64, since_unix: f64) -> Vec<f64> {
     let Ok(mut st) = conn.prepare(
         "SELECT ring_timestamp, captured_unix FROM events WHERE name = 'real_step_event_feature_1'",
@@ -1309,6 +1353,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
     let hrv5 = load_hrv5(&conn, &clock, now, since);
     let motion30 = load_motion30(&conn, &clock, now, since);
     let gait = load_gait_times(&conn, &clock, now, since);
+    let spo2_samples = load_spo2(&conn, &clock, now, now - 45.0 * 86_400.0);
     // battery readings the app stores on each connection (the ring's own debug_data
     // battery log feeds the summary's history; merge both)
     let app_battery: Vec<(f64, f64)> = conn
@@ -1450,6 +1495,23 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         .iter()
         .filter_map(|(ymd, &i)| Some((day_of_ymd(ymd)?, i)))
         .collect();
+
+    // nighttime breathing (last 45 nights with beats), scaled to your Oura history's
+    // typical breathing disturbance index once there's enough of both
+    let breath_nights: BTreeMap<i64, crate::breathing::NightBreathing> = main_by_day
+        .iter()
+        .filter(|(_, &i)| nights[i].end_unix > now - 45.0 * 86_400.0)
+        .map(|(&d, &i)| (d, crate::breathing::night(&beats, &spo2_samples, nights[i].start_unix, nights[i].end_unix)))
+        .collect();
+    let app_raw: Vec<f64> = breath_nights.values().filter_map(|b| b.raw()).collect();
+    let oura_bdi: Vec<f64> = imported
+        .iter()
+        .rev()
+        .take(180)
+        .filter_map(|d| d.oura.get("bdi").copied())
+        .collect();
+    let bdi_scale = crate::breathing::anchor(&app_raw, &oura_bdi);
+    let bdi_of = |d: i64| breath_nights.get(&d).and_then(|b| b.raw()).map(|r| r * bdi_scale.unwrap_or(1.0));
 
     // activity + stress, by local calendar day
     let sleep_windows: Vec<(f64, f64)> =
@@ -1846,6 +1908,14 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
                 "hrv": n.hrv,
                 "breath": n.breath,
                 "spo2": n.spo2,
+                "breathing_disturbance": bdi_of(day).map(round1),
+                "breathing": breath_nights.get(&day).map(|b| json!({
+                    "surges_per_h": b.surges_per_h.map(round1),
+                    "dips_per_h": b.dips_per_h.map(round1),
+                    "low_spo2": b.low_spo2.map(f64::round),
+                    "below90_min": b.below90_min,
+                    "anchored": bdi_scale.is_some(),
+                })),
                 "skin_temp": n.skin_temp,
                 "temp_dev": n.temp_dev,
                 "recovery_h": n.recovery_h[rec_k].map(round1),
@@ -1963,6 +2033,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         push("hrv", &ymd, d.avg_hrv);
         push("temp_dev", &ymd, d.temp_dev);
         push("breath", &ymd, d.breath);
+        push("bdi", &ymd, o("bdi"));
         push("total_sleep_min", &ymd, d.total_sleep_min);
         push("deep_min", &ymd, d.deep_min);
         push("rem_min", &ymd, d.rem_min);
@@ -1990,6 +2061,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
             push("temp_dev", &ymd, n.temp_dev);
             push("spo2", &ymd, n.spo2);
             push("breath", &ymd, n.breath);
+            push("bdi", &ymd, bdi_of(day));
             push(
                 "total_sleep_min",
                 &ymd,
@@ -2299,6 +2371,11 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         },
         "sleep_debt": summary["sleep_debt"],
         "symptoms": summary["symptoms"],
+        "breathing_meta": {
+            "app_nights": app_raw.len(),
+            "anchored": bdi_scale.is_some(),
+            "estimated": breath_nights.keys().any(|d| *d > today - 30),
+        },
         "fitness": fitness,
         "resilience": resilience,
         "bedtime": bedtime,

@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import io.github.bags156.oura.ble.RingScanner
 import io.github.bags156.oura.core.HrPoint
 import io.github.bags156.oura.core.WorkoutInput
+import io.github.bags156.oura.core.journalAddMeasure
 import io.github.bags156.oura.core.journalAddTag
 import io.github.bags156.oura.core.journalDelete
 import io.github.bags156.oura.core.journalDismiss
@@ -62,6 +63,12 @@ object Actions {
     suspend fun deleteRow(table: String, id: Long) = journal { journalDelete(Repository.journalPath, table, id) }
 
     suspend fun setRestMode(on: Boolean) = journal { journalSetRestMode(Repository.journalPath, on) }
+
+    /** Blood pressure (`bp`, value2 = diastolic), glucose or a lab result (`lab:<key>`). */
+    suspend fun addMeasure(kind: String, value: Double, value2: Double? = null, unit: String = "", unix: Long = System.currentTimeMillis() / 1000, note: String = "") =
+        journal { journalAddMeasure(Repository.measuresPath, unix, kind, value, value2, unit, note) }
+
+    suspend fun deleteMeasure(id: Long) = journal { journalDelete(Repository.measuresPath, "measures", id) }
 
     suspend fun dismissDetected(key: String) = journal { journalDismiss(Repository.journalPath, key) }
 

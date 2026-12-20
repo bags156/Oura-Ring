@@ -662,6 +662,7 @@ pub fn view_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize) ->
             ("hrv", d.avg_hrv),
             ("temp_dev", d.temp_dev),
             ("spo2", o("spo2")),
+            ("bdi", o("bdi")),
             ("breath", d.breath),
             ("total_sleep_min", d.total_sleep_min),
             ("deep_min", d.deep_min),

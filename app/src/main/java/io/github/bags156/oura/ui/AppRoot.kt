@@ -49,6 +49,7 @@ sealed interface Screen {
     data class Trends(val metric: String) : Screen
     data object Resilience : Screen
     data object Symptoms : Screen
+    data object HealthRadar : Screen
     data object Profile : Screen
     data object Goals : Screen
     data object Data : Screen
@@ -194,6 +195,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
             is Screen.Trends -> TrendsScreen(nav, view, top.metric)
             Screen.Resilience -> ResilienceScreen(nav, view)
             Screen.Symptoms -> SymptomsScreen(nav, view)
+            Screen.HealthRadar -> HealthRadarScreen(nav, view)
             Screen.Profile -> ProfileScreen(nav)
             Screen.Goals -> GoalsScreen(nav, view)
             Screen.Data -> DataScreen(nav)
