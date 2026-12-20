@@ -62,8 +62,8 @@ Independent validation found Oura's own step count correlates well at group leve
 
 The app's step estimate is built in layers; the most specific available one is used:
 
-1. **Default.** Minute-level METs through a cadence curve anchored on CADENCE-Adults: about 100 steps/min at 3 METs and about 130 at 6.
-2. **With an Oura export.** Your own MET→steps curve, fitted to Oura's daily step counts and validated by cross-validation. On the synthetic test export, median daily error fell from about 22% to about 3%.
+1. **Default.** Minute-level METs through a cadence curve set for Oura's MET scale: no steps below 1.5 METs (sitting and fidgeting), a few from 1.5 to 2.5, a walking ramp from 3 to 4 METs, a walking plateau of about 90–115 steps/min up to 8, and running cadences only from 10. Oura's minute METs run higher than the lab tables (CADENCE-Adults puts about 100 steps/min at 3 METs), so a curve anchored there counted sitting minutes as steps and brisk walks as runs; on real Oura days that earlier curve was about 160% off, this one about 20%.
+2. **With an Oura export or your Oura account.** Your own MET→steps curve, fitted to Oura's daily step counts once there are 10 full days, and used only if it beats the default on held-out days. On the synthetic test export, median daily error fell from about 22% to about 3%.
 3. **With your phone's steps (Health Connect).** Hourly step counts written by your phone's pedometer app become a personal answer key. The app fits a cadence curve plus steps per gait packet to hours when the ring was worn. Hours when the phone obviously stayed behind (its count far below what the ring's movement implies) are dropped. The result is used only if it beats layer 1 or 2 on held-out days.
 
 **Active calories:** Σ max(MET − 1, 0) × weight / 60. With an export, the app also fits a per-user factor to Oura's active calories.
