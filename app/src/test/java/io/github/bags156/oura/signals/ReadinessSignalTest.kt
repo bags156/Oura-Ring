@@ -22,10 +22,11 @@ class ReadinessSignalTest {
         assertEquals(0.84, s.progress!!, 1e-9)
     }
 
-    @Test fun aLowDayNeedsAttention() {
-        assertEquals("attention", ReadinessSignal.of(view(day("2026-12-19", 58, "Pay attention")), "2026-12-19").state)
-        assertEquals("attention", ReadinessSignal.of(view(day("2026-12-19", 52)), "2026-12-19").state)
-        assertEquals("ok", ReadinessSignal.of(view(day("2026-12-19", 66, "Fair")), "2026-12-19").state)
+    @Test fun aLowDayIsInformationNotAnAlarm() {
+        val low = ReadinessSignal.of(view(day("2026-12-19", 58, "Pay attention")), "2026-12-19")
+        assertEquals("ok", low.state)
+        assertEquals("Pay attention", low.detail)
+        assertEquals("ok", ReadinessSignal.of(view(day("2026-12-19", 52)), "2026-12-19").state)
     }
 
     @Test fun yesterdayIsNotToday() {
