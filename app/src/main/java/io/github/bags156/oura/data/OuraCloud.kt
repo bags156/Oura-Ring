@@ -47,9 +47,18 @@ import org.json.JSONObject
 object OuraCloud {
     const val PORT = 47213
     const val REDIRECT_URI = "http://localhost:$PORT/callback"
-    const val PORTAL_URL = "https://cloud.ouraring.com/oauth/applications"
+    const val PORTAL_URL = "https://developer.ouraring.com/applications"
     private const val AUTHORIZE = "https://cloud.ouraring.com/oauth/authorize"
-    private const val TOKEN = "https://api.ouraring.com/oauth/token"
+    /**
+     * Where tokens come from. Apps made on Oura's newer portal (developer.ouraring.com) only get
+     * tokens from moi.ouraring.com; older apps work there too, and the documented
+     * api.ouraring.com endpoint is kept as a fallback. A code the wrong endpoint rejects can be
+     * revoked, so the one that works for most apps goes first.
+     */
+    private val TOKEN_URLS = listOf(
+        "https://moi.ouraring.com/oauth/v2/ext/oauth-token",
+        "https://api.ouraring.com/oauth/token",
+    )
     private const val REVOKE = "https://api.ouraring.com/oauth/revoke"
     private const val API = "https://api.ouraring.com/v2/usercollection/"
 
@@ -87,6 +96,8 @@ object OuraCloud {
     fun saveCredentials(id: String, secret: String) {
         secrets.put("client_id", id.trim())
         secrets.put("client_secret", secret.trim())
+        // A new API app may belong to the other portal: try the endpoints in order again.
+        secrets.put("token_url", null)
     }
 
     private fun saveTokens(j: JSONObject) {
@@ -118,13 +129,46 @@ object OuraCloud {
         Repository.prefs.cloudBackfilled = false
     }
 
+    /**
+     * Asks for tokens: first where it worked last time, then the other endpoint if that one turns
+     * the app down or can't be reached. Remembers the one that answered, for refreshes.
+     */
     private fun tokenRequest(form: Map<String, String>): JSONObject {
-        val c = URL(TOKEN).openConnection() as HttpURLConnection
+        val saved = secrets.get("token_url")?.takeIf { it in TOKEN_URLS }
+        val order = listOfNotNull(saved) + TOKEN_URLS.filterNot { it == saved }
+        // A refusal says more than a timeout, so it's the one reported when both fail.
+        var refusal: CloudException? = null
+        var failure: Throwable? = null
+        for (round in 0..1) {
+            // A second round only when every endpoint dropped the connection, after a short pause.
+            if (round == 1) {
+                if (refusal != null) break
+                Thread.sleep(2_000)
+            }
+            for (url in order) {
+                try {
+                    val j = tokenRequestAt(url, form)
+                    secrets.put("token_url", url)
+                    return j
+                } catch (e: CloudException) {
+                    if (refusal == null) refusal = e
+                    failure = e
+                } catch (e: IOException) {
+                    failure = e
+                }
+                RingLog.d("cloud", "token endpoint ${URL(url).host} failed: ${failure?.message}")
+            }
+        }
+        throw refusal ?: failure ?: CloudException("Oura sign-in failed")
+    }
+
+    private fun tokenRequestAt(endpoint: String, form: Map<String, String>): JSONObject {
+        val c = URL(endpoint).openConnection() as HttpURLConnection
         try {
             c.requestMethod = "POST"
             c.doOutput = true
-            c.connectTimeout = 20_000
-            c.readTimeout = 30_000
+            c.connectTimeout = 15_000
+            c.readTimeout = 20_000
             c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
             c.setRequestProperty("Accept", "application/json")
             val body = form.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
@@ -461,7 +505,8 @@ object OuraCloud {
 
     fun readable(e: Throwable): String = when (e) {
         is CloudException -> e.message ?: "Oura error"
-        is java.net.UnknownHostException, is java.net.ConnectException, is SocketTimeoutException -> "No connection to Oura"
+        is java.net.UnknownHostException, is java.net.ConnectException -> "No connection to Oura. Check that the phone is online and try again."
+        is SocketTimeoutException -> "Oura didn't answer in time. Try again in a minute."
         is IOException -> "Network error: ${e.message}"
         else -> e.message ?: e.javaClass.simpleName
     }
