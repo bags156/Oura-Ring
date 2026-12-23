@@ -118,6 +118,7 @@ private fun ScoreGap(s: JSONObject, days: Int, tuningNeeds: Int) {
     val gap = s.num("mean_gap")
     val bias = s.num("bias") ?: 0.0
     val tuned = s.num("tuned_mean_gap")
+    val tunedBase = s.num("tuned_builtin_gap") ?: gap
     Card {
         Text(name, style = MaterialTheme.typography.titleSmall, color = scoreColor(s.str("score")))
         Text(
@@ -139,10 +140,17 @@ private fun ScoreGap(s: JSONObject, days: Int, tuningNeeds: Int) {
                 "Tuned to your history",
                 when {
                     tuned == null -> "after $tuningNeeds days"
-                    tuned < gap - 0.5 -> "${Fmt.one(tuned)} points"
+                    tunedBase != null && tuned < tunedBase - 0.5 -> "${Fmt.one(tuned)} points"
                     else -> "no better yet (more days needed)"
                 },
             )
+            if (tuned != null) {
+                KeyValue("Tuned, within 5 points", "${Fmt.int(s.num("tuned_within5"))}% of days")
+                Note(
+                    "Checked on days it didn't learn from" +
+                        (if (s.str("score") == "activity") ", after your first week (Oura was still using new-member defaults)." else "."),
+                )
+            }
         }
     }
 }

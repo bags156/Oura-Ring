@@ -45,10 +45,18 @@ On the synthetic test export it reaches 93% (baseline 67%). Real nights will be 
 
 | Score | Built-in (no import) | Calibrated |
 |---|---|---|
-| **Sleep** (7 contributors) | open_oura's recovered weights (35/15/10/10/10/10/10). Curves follow Oura's guidance, e.g. 90 min or more of REM is optimal. | Per-contributor isotonic, binned or linear curves fitted to your sub-scores, plus re-fitted weights (non-negative least squares on the simplex). |
+| **Sleep** (7 contributors) | open_oura's recovered weights (35/15/10/10/10/10/10). Curves follow Oura's guidance, e.g. 90 min or more of REM is optimal. | Per-contributor curves fitted to your sub-scores, plus re-fitted weights (see *How fast tuning starts*). |
 | **Readiness** (9 contributors) | Oura's current set, including **sleep regularity**, and Oura's published windows and thresholds: <br>• resting HR vs. your 2-month average, penalised at +3–5 bpm or −10–15 bpm<br>• HRV: recency-weighted 14 days vs. 3 months<br>• Recovery index: hours after your heart rate stabilises, with 6 h or more optimal<br>• previous-day activity: ≤ 8 h of inactivity is fine<br>• sleep and activity balance: 2 weeks vs. 2 months | Same, plus:<br>• the "stabilised" tolerance for the Recovery index (0–6 bpm)<br>• the HRV and resting-HR curves<br>• the weights, which now include sleep regularity |
 | **Activity** (6 contributors) | Inactive time, hour-long inactive stretches, days meeting target, training days and volume, easy days. | Curves, weights, and which "training day" threshold (15/30/45 min) explains your scores. |
 | **Activity goal** | Your setting, adjusted ±15–25% by readiness. | Your own Oura rule: target = base + slope × (readiness − 75), fitted to your history. |
+
+### How fast tuning starts
+
+- **Part-scores:** a straight line from your measurement to Oura's part-score from **8 days**, checked by leaving each day out in turn. Free-form (isotonic or binned) curves join at **20 days**. A line may follow your data one range-width past the days it has seen, then holds. Parts built on 7-day windows (targets met, training days and volume, easy days, activity balance) skip a new account's first week, when Oura is still using new-member defaults.
+- **Weights** that combine part-scores into a score: from **10 days**, fitted to Oura's own part-scores with a pull toward the built-in weights, its strength chosen on held-out days.
+- Every piece is used only when it beats the built-in version on days it didn't learn from.
+
+On one real account with 15 days (Dec 2026), tuning each morning only on the days before it gave: sleep 1.6 points from Oura (built-in 6.1), readiness 7.7 (11.6), activity 2.0 (3.0). Readiness misses most on unusually bad nights until it has seen a few.
 
 Without calibration, the scores are reconstructions with the right structure. With it, the screen shows each score's held-out error, side by side with the built-in curves' error on the same days.
 

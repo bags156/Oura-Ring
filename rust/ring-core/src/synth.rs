@@ -783,6 +783,38 @@ mod tests {
     use crate::history;
 
     #[test]
+    fn two_weeks_of_history_already_tune_the_scores() {
+        // a new account: 14 days, tuned each morning on the days before only
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("oura.zip");
+        write_export(zip.to_str().unwrap(), 14, 20_000, -6.0, 11).unwrap();
+        let days = history::parse_export(&zip, -6.0).unwrap().days;
+        let feats = crate::calib::engineer(&days, 8.0);
+        let (mut tuned, mut builtin) = (Vec::new(), Vec::new());
+        for i in 9..days.len() {
+            let cal = crate::calib::fit(&days[..i], 78.0, 8.0);
+            let Some(oura) = days[i].oura.get("sleep").copied() else { continue };
+            let (mut n, mut d, mut bn, mut bd) = (0.0, 0.0, 0.0, 0.0);
+            for s in crate::calib::specs_for("sleep") {
+                if let (Some(v), _) = cal.sub("sleep", s.key, &feats[i]) {
+                    let w = cal.weight("sleep", s.key, s.weight);
+                    n += w * v;
+                    d += w;
+                }
+                if let Some(v) = crate::calib::default_sub("sleep", s.key, &feats[i]) {
+                    bn += s.weight * v;
+                    bd += s.weight;
+                }
+            }
+            tuned.push((n / d - oura).abs());
+            builtin.push((bn / bd - oura).abs());
+        }
+        let m = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        assert!(tuned.len() >= 4);
+        assert!(m(&tuned) < m(&builtin) * 0.7, "tuned {:.1} vs built-in {:.1}", m(&tuned), m(&builtin));
+    }
+
+    #[test]
     fn calibration_recovers_a_users_curves_from_an_export() {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("oura.zip");

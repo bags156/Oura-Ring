@@ -562,6 +562,9 @@ pub fn compare_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize)
                 "largest": abs.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x)))),
                 "tuned_mean_gap": tuned.map(|e| round1(e.mae)),
                 "tuned_within5": tuned.map(|e| round1(e.within5 * 100.0)),
+                // the built-in formulas on the same days the tuned figure covers
+                "tuned_builtin_gap": tuned.map(|e| round1(e.default_mae)),
+                "tuned_days": tuned.map(|e| e.n),
             })
         })
         .collect();
@@ -606,7 +609,7 @@ pub fn compare_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize)
     json!({
         "available": !days.is_empty(),
         "days_compared": gaps.values().map(Vec::len).max().unwrap_or(0),
-        "tuning_needs": 10,
+        "tuning_needs": calib::LINE_MIN_DAYS,
         "scores": scores,
         "contributors": contributors,
         "steps": steps,
