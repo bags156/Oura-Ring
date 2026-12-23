@@ -1016,8 +1016,15 @@ pub enum Curve {
     },
     /// Binned means, linear between bin centres (non-monotone drivers).
     Emp { xs: Vec<f64>, ys: Vec<f64> },
-    /// `b·x + intercept` (intercept last).
-    Lin { b: Vec<f64> },
+    /// `b·x + intercept` (intercept last). Drivers are held inside the range the curve
+    /// was fitted on (`lo`..`hi`), so a few weeks of history can't extrapolate wildly.
+    Lin {
+        b: Vec<f64>,
+        #[serde(default)]
+        lo: Vec<f64>,
+        #[serde(default)]
+        hi: Vec<f64>,
+    },
 }
 
 impl Curve {
@@ -1025,9 +1032,20 @@ impl Curve {
         let v = match self {
             Curve::Mono { sign, xs, ys } => interp(sign * x[0], xs, ys),
             Curve::Emp { xs, ys } => interp(x[0], xs, ys),
-            Curve::Lin { b } => {
+            Curve::Lin { b, lo, hi } => {
                 let n = b.len() - 1;
-                x.iter().take(n).zip(b).map(|(a, w)| a * w).sum::<f64>() + b[n]
+                x.iter()
+                    .take(n)
+                    .enumerate()
+                    .map(|(j, a)| {
+                        let a = match (lo.get(j), hi.get(j)) {
+                            (Some(l), Some(h)) if l <= h => a.clamp(*l, *h),
+                            _ => *a,
+                        };
+                        a * b[j]
+                    })
+                    .sum::<f64>()
+                    + b[n]
             }
         };
         v.clamp(0.0, 100.0)
@@ -1093,11 +1111,25 @@ impl Curve {
                 Some(Curve::Emp { xs, ys })
             }
             Kind::Lin => {
-                let p = x[0].len() + 1;
+                // ridge on standardised drivers (λ = 1): steady with a dozen days, and
+                // negligible once there are months of them
+                let k = x[0].len();
+                let n = x.len() as f64;
+                let mu: Vec<f64> = (0..k).map(|j| x.iter().map(|r| r[j]).sum::<f64>() / n).collect();
+                let sd: Vec<f64> = (0..k)
+                    .map(|j| {
+                        let v = x.iter().map(|r| (r[j] - mu[j]).powi(2)).sum::<f64>() / n;
+                        if v.sqrt() > 1e-9 { v.sqrt() } else { 1.0 }
+                    })
+                    .collect();
+                let p = k + 1;
                 let mut ata = vec![vec![0.0; p]; p];
                 let mut aty = vec![0.0; p];
                 for (r, yy) in x.iter().zip(y) {
-                    let row: Vec<f64> = r.iter().copied().chain(std::iter::once(1.0)).collect();
+                    let row: Vec<f64> = (0..k)
+                        .map(|j| (r[j] - mu[j]) / sd[j])
+                        .chain(std::iter::once(1.0))
+                        .collect();
                     for i in 0..p {
                         aty[i] += row[i] * yy;
                         for j in 0..p {
@@ -1105,15 +1137,42 @@ impl Curve {
                         }
                     }
                 }
-                let tr: f64 = (0..p).map(|i| ata[i][i]).sum::<f64>() / p as f64;
-                for (i, r) in ata.iter_mut().enumerate().take(p - 1) {
-                    r[i] += 1e-6 * tr.max(1.0);
+                for (i, r) in ata.iter_mut().enumerate().take(k) {
+                    r[i] += 1.0;
                 }
-                solve(ata, aty).map(|b| Curve::Lin { b })
+                let z = solve(ata, aty)?;
+                let mut b: Vec<f64> = (0..k).map(|j| z[j] / sd[j]).collect();
+                b.push(z[k] - (0..k).map(|j| z[j] * mu[j] / sd[j]).sum::<f64>());
+                // may run one range-width past the days seen: enough to follow a first really
+                // bad night, not enough to run away
+                let margin = 1.0;
+                let mn: Vec<f64> = (0..k).map(|j| x.iter().map(|r| r[j]).fold(f64::INFINITY, f64::min)).collect();
+                let mx: Vec<f64> = (0..k).map(|j| x.iter().map(|r| r[j]).fold(f64::NEG_INFINITY, f64::max)).collect();
+                let lo = (0..k).map(|j| mn[j] - margin * (mx[j] - mn[j])).collect();
+                let hi = (0..k).map(|j| mx[j] + margin * (mx[j] - mn[j])).collect();
+                Some(Curve::Lin { b, lo, hi })
             }
         }
     }
 }
+
+/// Drivers over a 7-day window: not learned from a new account's first week.
+const WARMUP_DRIVERS: &[&str] = &[
+    "target_days7",
+    "train_days7_15",
+    "train_days7_30",
+    "train_days7_45",
+    "volume7",
+    "easy_days7",
+    "act_bal_ratio",
+];
+
+/// Days of history before a part-score can be tuned with a straight line.
+pub const LINE_MIN_DAYS: usize = 8;
+/// …and with a free-form (isotonic or binned) curve.
+pub const SHAPE_MIN_DAYS: usize = 20;
+/// Days before the weights that combine part-scores into a score are tuned.
+pub const WEIGHTS_MIN_DAYS: usize = 10;
 
 /// Blocked k-fold cross-validated predictions (contiguous folds, so neighbouring
 /// days don't leak into each other's test set).
@@ -1166,6 +1225,11 @@ pub struct Weights {
     pub n: usize,
     pub r2: f64,
     pub used: bool,
+    /// held-out error of the tuned weights, and of the built-in ones (score points)
+    #[serde(default)]
+    pub mae: Option<f64>,
+    #[serde(default)]
+    pub default_mae: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1388,48 +1452,71 @@ fn quantiles(v: &[f64], k: usize) -> Vec<f64> {
 
 // ── fitting ──────────────────────────────────────────────────────────────────
 
-/// Projection onto { w ≥ 0, Σw = total } (Duchi et al. 2008).
-fn project_simplex(v: &[f64], total: f64) -> Vec<f64> {
-    let mut u = v.to_vec();
-    u.sort_by(|a, b| b.total_cmp(a));
-    let mut css = 0.0;
-    let mut theta = 0.0;
-    for (i, ui) in u.iter().enumerate() {
-        css += ui;
-        let t = (css - total) / (i + 1) as f64;
-        if ui - t > 0.0 {
-            theta = t;
+/// Weighted mean of the part-scores that are present.
+fn combine(v: &[Option<f64>], w: &[f64]) -> Option<f64> {
+    let (mut num, mut den) = (0.0, 0.0);
+    for (x, wt) in v.iter().zip(w) {
+        if let Some(x) = x {
+            num += wt * x;
+            den += wt;
         }
     }
-    v.iter().map(|x| (x - theta).max(0.0)).collect()
+    (den > 0.0).then(|| num / den)
 }
 
-/// Weights w ≥ 0, Σw = `total`, minimising Σ (y − Σ wᵢxᵢ/100)².
-fn fit_simplex(x: &[Vec<f64>], y: &[f64], total: f64, init: &[f64]) -> Vec<f64> {
-    let p = init.len();
-    let mut w = project_simplex(init, total);
-    // Lipschitz constant of the gradient: 2·λmax(XᵀX)/100² ≤ 2·trace/100²
-    let tr: f64 = x
-        .iter()
-        .map(|r| r.iter().map(|v| v * v).sum::<f64>())
-        .sum::<f64>()
-        / 10_000.0;
-    let step = 1.0 / (2.0 * tr).max(1e-9);
-    for _ in 0..4000 {
-        let mut g = vec![0.0; p];
-        for (r, yy) in x.iter().zip(y) {
-            let pred: f64 = r.iter().zip(&w).map(|(a, b)| a * b).sum::<f64>() / 100.0;
-            let e = pred - yy;
-            for j in 0..p {
-                g[j] += 2.0 * e * r[j] / 100.0;
+/// Weights (each 0.5–60) that make `combine` match `y`, with a ridge pull toward `w0`.
+/// Projected gradient descent with a backtracking step.
+fn fit_weights(v: &[Vec<Option<f64>>], y: &[f64], w0: &[f64], lam: f64) -> Vec<f64> {
+    let k = w0.len();
+    let loss = |w: &[f64]| -> f64 {
+        v.iter()
+            .zip(y)
+            .filter_map(|(r, t)| Some((combine(r, w)? - t).powi(2)))
+            .sum::<f64>()
+            + lam * w.iter().zip(w0).map(|(a, b)| (a - b).powi(2)).sum::<f64>()
+    };
+    let mut w = w0.to_vec();
+    let mut f0 = loss(&w);
+    let mut step = 0.05;
+    for _ in 0..3000 {
+        let mut g = vec![0.0; k];
+        for (r, t) in v.iter().zip(y) {
+            let (mut num, mut den) = (0.0, 0.0);
+            for j in 0..k {
+                if let Some(x) = r[j] {
+                    num += w[j] * x;
+                    den += w[j];
+                }
+            }
+            if den <= 0.0 {
+                continue;
+            }
+            let p = num / den;
+            for j in 0..k {
+                if let Some(x) = r[j] {
+                    g[j] += 2.0 * (p - t) * (x - p) / den;
+                }
             }
         }
-        let next: Vec<f64> = w.iter().zip(&g).map(|(a, b)| a - step * b).collect();
-        let next = project_simplex(&next, total);
-        let delta: f64 = next.iter().zip(&w).map(|(a, b)| (a - b).abs()).sum();
-        w = next;
-        if delta < 1e-7 {
-            break;
+        for j in 0..k {
+            g[j] += 2.0 * lam * (w[j] - w0[j]);
+        }
+        let mut moved = None;
+        while step > 1e-10 {
+            let cand: Vec<f64> = w.iter().zip(&g).map(|(a, b)| (a - step * b).clamp(0.5, 60.0)).collect();
+            let f1 = loss(&cand);
+            if f1 < f0 {
+                moved = Some(cand.iter().zip(&w).map(|(a, b)| (a - b).abs()).sum::<f64>());
+                w = cand;
+                f0 = f1;
+                step *= 1.5;
+                break;
+            }
+            step *= 0.5;
+        }
+        match moved {
+            Some(d) if d > 1e-7 => {}
+            _ => break,
         }
     }
     w
@@ -1462,15 +1549,35 @@ pub fn fit(history: &[Day], weight_kg: f64, need_h: f64) -> Calibration {
     for s in SPECS {
         let full = format!("{}.{}", s.score, s.key);
         let mut best: Option<(Fitted, BTreeMap<i64, f64>)> = None;
-        for (drivers, kind) in s.cands {
+        // each driver set as its own shape (isotonic / binned) and as a straight line:
+        // a line needs far fewer days, a shape takes over once there are enough
+        let tries: Vec<(&[&str], Kind)> = s
+            .cands
+            .iter()
+            .flat_map(|(d, k)| {
+                let mut v = vec![(*d, *k)];
+                if *k != Kind::Lin {
+                    v.push((*d, Kind::Lin));
+                }
+                v
+            })
+            .collect();
+        for (drivers, kind) in tries {
+            let kind = &kind;
             let mut x = Vec::new();
             let mut y = Vec::new();
             let mut dd = Vec::new();
             let mut defaults = Vec::new();
+            let warm = drivers.iter().any(|k| WARMUP_DRIVERS.contains(k));
             for (d, f) in &rows {
                 let Some(target) = d.oura.get(&full).copied() else {
                     continue;
                 };
+                // a new account's first week: 7-day windows aren't full and Oura is still
+                // using new-member defaults, so those days would teach the wrong curve
+                if warm && d.day < cal.first_day + 7 {
+                    continue;
+                }
                 let Some(xr) = drivers
                     .iter()
                     .map(|k| f.get(k).copied())
@@ -1483,10 +1590,13 @@ pub fn fit(history: &[Day], weight_kg: f64, need_h: f64) -> Calibration {
                 dd.push(d.day);
                 defaults.push(default_sub(s.score, s.key, f));
             }
-            if y.len() < 20 {
+            let need = if *kind == Kind::Lin { LINE_MIN_DAYS.max(4 + 2 * drivers.len()) } else { SHAPE_MIN_DAYS };
+            if y.len() < need {
                 continue;
             }
-            let Some(pred) = cv_predict(*kind, &x, &y, 5) else {
+            // leave-one-out while history is short, blocked 5-fold after
+            let folds = if y.len() < SHAPE_MIN_DAYS { y.len() } else { 5 };
+            let Some(pred) = cv_predict(*kind, &x, &y, folds) else {
                 continue;
             };
             let Some(curve) = Curve::fit(*kind, &x, &y) else {
@@ -1499,7 +1609,7 @@ pub fn fit(history: &[Day], weight_kg: f64, need_h: f64) -> Calibration {
                     .zip(&y)
                     .filter_map(|(p, t)| p.map(|p| (p, *t)))
                     .collect();
-                (pairs.len() >= 10).then(|| {
+                (pairs.len() >= 5).then(|| {
                     mae(
                         &pairs.iter().map(|p| p.0).collect::<Vec<_>>(),
                         &pairs.iter().map(|p| p.1).collect::<Vec<_>>(),
@@ -1534,69 +1644,72 @@ pub fn fit(history: &[Day], weight_kg: f64, need_h: f64) -> Calibration {
     for score in ["sleep", "readiness", "activity"] {
         let specs: Vec<&Spec> = specs_for(score).collect();
         let keys: Vec<String> = specs.iter().map(|s| format!("{score}.{}", s.key)).collect();
-        let finals: Vec<(&Day, f64)> = rows
-            .iter()
-            .filter_map(|(d, _)| d.oura.get(score).map(|v| (*d, *v)))
-            .collect();
-        // contributors present on ≥ 80 % of scored days take part in the fit
-        let present: Vec<usize> = (0..specs.len())
-            .filter(|&j| {
-                finals
-                    .iter()
-                    .filter(|(d, _)| d.oura.contains_key(&keys[j]))
-                    .count() as f64
-                    >= 0.8 * finals.len() as f64
-            })
-            .collect();
-        let mut x = Vec::new();
-        let mut y = Vec::new();
-        for (d, v) in &finals {
-            if let Some(r) = present
-                .iter()
-                .map(|&j| d.oura.get(&keys[j]).copied())
-                .collect::<Option<Vec<f64>>>()
-            {
-                x.push(r);
-                y.push(*v);
+        // combiner weights: Oura's own part-scores → Oura's score, pulled toward the
+        // built-in weights (ridge) with the strength picked on held-out days; used only
+        // when that held-out error beats the built-in weights by 10 %
+        let mut vrows: Vec<(i64, Vec<Option<f64>>, f64)> = Vec::new();
+        for (d, _) in &rows {
+            let Some(actual) = d.oura.get(score).copied() else {
+                continue;
+            };
+            let v: Vec<Option<f64>> = keys.iter().map(|k| d.oura.get(k).copied()).collect();
+            if v.iter().filter(|x| x.is_some()).count() >= 3 {
+                vrows.push((d.day, v, actual));
             }
         }
-        if y.len() >= 30 && !present.is_empty() {
-            let missing_w: f64 = (0..specs.len())
-                .filter(|j| !present.contains(j))
-                .map(|j| specs[j].weight)
-                .sum();
-            let total = 100.0 - missing_w.min(40.0);
-            // fit the present contributors' weights normalised to 100, then give
-            // them the share the absent ones (default weights) leave over
-            let init_sum: f64 = present.iter().map(|&j| specs[j].weight).sum();
-            let init: Vec<f64> = present
-                .iter()
-                .map(|&j| specs[j].weight * 100.0 / init_sum)
-                .collect();
-            let w = fit_simplex(&x, &y, 100.0, &init);
-            let pred: Vec<f64> = x
-                .iter()
-                .map(|r| r.iter().zip(&w).map(|(a, b)| a * b).sum::<f64>() / 100.0)
-                .collect();
-            let fit_r2 = r2(&pred, &y);
-            let mut wm = BTreeMap::new();
-            for (k, &j) in present.iter().enumerate() {
-                wm.insert(specs[j].key.to_string(), w[k] * total / 100.0);
-            }
-            for (j, s) in specs.iter().enumerate() {
-                if !present.contains(&j) {
-                    wm.insert(s.key.to_string(), s.weight);
+        let mut held_w: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+        if vrows.len() >= WEIGHTS_MIN_DAYS {
+            let w0: Vec<f64> = specs.iter().map(|s| s.weight).collect();
+            let v: Vec<Vec<Option<f64>>> = vrows.iter().map(|r| r.1.clone()).collect();
+            let y: Vec<f64> = vrows.iter().map(|r| r.2).collect();
+            let n = y.len();
+            let default_errs: Vec<f64> = v.iter().zip(&y).filter_map(|(r, t)| Some((combine(r, &w0)? - t).abs())).collect();
+            let default_mae = mean(&default_errs).unwrap_or(f64::INFINITY);
+            // leave-one-out while short, blocked 5-fold once there are 30 days
+            let folds = if n < 30 { n } else { 5 };
+            let mut best: Option<(f64, f64, Vec<Vec<f64>>)> = None;
+            for lam in [0.1, 0.3, 1.0, 3.0] {
+                let mut errs = Vec::new();
+                let mut ws = vec![w0.clone(); n];
+                for f in 0..folds {
+                    let (lo, hi) = (f * n / folds, (f + 1) * n / folds);
+                    let (tv, ty): (Vec<Vec<Option<f64>>>, Vec<f64>) =
+                        (0..n).filter(|i| *i < lo || *i >= hi).map(|i| (v[i].clone(), y[i])).unzip();
+                    let w = fit_weights(&tv, &ty, &w0, lam);
+                    for i in lo..hi {
+                        if let Some(p) = combine(&v[i], &w) {
+                            errs.push((p - y[i]).abs());
+                        }
+                        ws[i] = w.clone();
+                    }
+                }
+                let m = mean(&errs).unwrap_or(f64::INFINITY);
+                if best.as_ref().map_or(true, |b| m < b.0) {
+                    best = Some((m, lam, ws));
                 }
             }
-            cal.weights.insert(
-                score.to_string(),
-                Weights {
-                    w: wm,
-                    n: y.len(),
-                    r2: fit_r2,
-                    used: fit_r2 >= 0.85,
-                },
-            );
+            if let Some((m, lam, ws)) = best {
+                let w = fit_weights(&v, &y, &w0, lam);
+                let (pp, yy): (Vec<f64>, Vec<f64>) =
+                    v.iter().zip(&y).filter_map(|(r, t)| Some((combine(r, &w)?, *t))).unzip();
+                let used = m < default_mae * 0.9;
+                if used {
+                    for (r, wi) in vrows.iter().zip(ws) {
+                        held_w.insert(r.0, wi);
+                    }
+                }
+                cal.weights.insert(
+                    score.to_string(),
+                    Weights {
+                        w: specs.iter().zip(&w).map(|(s, x)| (s.key.to_string(), *x)).collect(),
+                        n,
+                        r2: r2(&pp, &yy),
+                        used,
+                        mae: Some(m),
+                        default_mae: Some(default_mae),
+                    },
+                );
+            }
         }
         // end-to-end: your history's raw metrics → our pipeline → vs Oura's score
         let mut e = EndToEnd::default();
@@ -1605,10 +1718,18 @@ pub fn fit(history: &[Day], weight_kg: f64, need_h: f64) -> Calibration {
             let Some(actual) = d.oura.get(score).copied() else {
                 continue;
             };
+            // activity's parts run over 7-day windows: judge it after a new account's first week
+            if score == "activity" && d.day < cal.first_day + 7 {
+                continue;
+            }
             let (mut num, mut den, mut dnum, mut dden) = (0.0, 0.0, 0.0, 0.0);
-            for s in &specs {
+            for (j, s) in specs.iter().enumerate() {
                 let full = format!("{score}.{}", s.key);
-                let w = cal.weight(score, s.key, s.weight);
+                // the weights fitted without this day, when tuned weights are in use
+                let w = held_w
+                    .get(&d.day)
+                    .map(|ws| ws[j])
+                    .unwrap_or_else(|| cal.weight(score, s.key, s.weight));
                 let sub = cv_pred
                     .get(&full)
                     .and_then(|m| m.get(&d.day).copied())
@@ -1627,7 +1748,7 @@ pub fn fit(history: &[Day], weight_kg: f64, need_h: f64) -> Calibration {
                 derrs.push(((dnum / dden).round() - actual).abs());
             }
         }
-        if errs.len() >= 10 {
+        if errs.len() >= 7 {
             e.n = errs.len();
             e.mae = mean(&errs).unwrap_or(0.0);
             e.default_mae = mean(&derrs).unwrap_or(0.0);
@@ -2210,25 +2331,43 @@ mod tests {
     }
 
     #[test]
-    fn simplex_fit_recovers_weights() {
-        let w_true = [35.0, 15.0, 50.0];
-        let x: Vec<Vec<f64>> = (0..60)
+    fn weight_fit_recovers_weights_from_two_weeks_with_gaps() {
+        // Oura's part-scores for 14 days, some missing (new-user baselines), and a
+        // score made with weights unlike the built-in ones
+        let w_true = [20.0, 2.0, 30.0, 10.0];
+        let w0 = [15.0, 15.0, 15.0, 15.0];
+        let v: Vec<Vec<Option<f64>>> = (0..14)
             .map(|i| {
                 vec![
-                    (i * 7 % 50) as f64 + 40.0,
-                    (i * 13 % 60) as f64 + 30.0,
-                    (i * 3 % 40) as f64 + 55.0,
+                    Some((i * 7 % 50) as f64 + 40.0),
+                    Some((i * 13 % 60) as f64 + 30.0),
+                    (i > 4).then(|| (i * 3 % 40) as f64 + 55.0),
+                    Some((i * 11 % 45) as f64 + 50.0),
                 ]
             })
             .collect();
-        let y: Vec<f64> = x
-            .iter()
-            .map(|r| r.iter().zip(w_true).map(|(a, b)| a * b).sum::<f64>() / 100.0)
-            .collect();
-        let w = fit_simplex(&x, &y, 100.0, &[33.0, 33.0, 34.0]);
-        for (a, b) in w.iter().zip(w_true) {
-            assert!((a - b).abs() < 1.0, "{w:?}");
-        }
+        let y: Vec<f64> = v.iter().map(|r| combine(r, &w_true).unwrap()).collect();
+        let w = fit_weights(&v, &y, &w0, 0.1);
+        let err: f64 = v.iter().zip(&y).map(|(r, t)| (combine(r, &w).unwrap() - t).abs()).sum::<f64>() / 14.0;
+        let base: f64 = v.iter().zip(&y).map(|(r, t)| (combine(r, &w0).unwrap() - t).abs()).sum::<f64>() / 14.0;
+        assert!(err < 0.5 && base > 2.0, "fit {err:.2} vs built-in {base:.2}, {w:?}");
+        // the second part barely counts in the truth
+        assert!(w[1] < w[0] / 3.0, "{w:?}");
+    }
+
+    #[test]
+    fn line_curve_holds_drivers_inside_the_fitted_range() {
+        let x: Vec<Vec<f64>> = (0..10).map(|i| vec![5.0 + i as f64 * 0.3]).collect();
+        let y: Vec<f64> = x.iter().map(|r| 100.0 - 8.0 * r[0]).collect(); // 60 → 38.4
+        let c = Curve::fit(Kind::Lin, &x, &y).unwrap();
+        assert!((c.predict(&[6.0]) - 52.0).abs() < 1.5, "{}", c.predict(&[6.0]));
+        // days seen run 5.0–7.7: it follows the line one range-width further (to 10.4)…
+        assert!(c.predict(&[9.0]) < c.predict(&[7.7]) - 8.0);
+        // …and holds there instead of running on
+        assert!((c.predict(&[12.0]) - c.predict(&[10.4])).abs() < 1e-9);
+        // and an old saved line (no range) still predicts
+        let old: Curve = serde_json::from_str(r#"{"kind":"lin","b":[2.0,10.0]}"#).unwrap();
+        assert_eq!(old.predict(&[5.0]), 20.0);
     }
 
     #[test]
