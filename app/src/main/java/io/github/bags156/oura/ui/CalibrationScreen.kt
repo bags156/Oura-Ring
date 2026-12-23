@@ -21,6 +21,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -159,6 +160,41 @@ fun CalibrationScreen(nav: Nav, view: AppView?) {
                     }
                     cal.obj("stress")?.let { s ->
                         KeyValue("Typical day (stress)", "${Fmt.dur(s.num("stressed_min"))} stressed · ${Fmt.dur(s.num("restored_min"))} restored")
+                    }
+                }
+            }
+            item {
+                // after the switch to direct ring mode: how this app's own readings are lined up
+                val appView by Repository.view.collectAsState()
+                val br = appView?.calibration.obj("bridge")
+                if (br != null && !Repository.prefs.cloud && (br.int("oura_nights") ?: 0) >= 7) {
+                    val n = br.int("nights") ?: 0
+                    val of = br.int("of") ?: 14
+                    SectionTitle("Lining up with Oura")
+                    Card {
+                        Text(
+                            when {
+                                n < 3 -> "Starts after 3 nights with the ring ($n so far)"
+                                n < of -> "$n of $of nights"
+                                else -> "Settled after $of nights"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        br.num("lowest_hr")?.let { s ->
+                            KeyValue("Resting heart rate", if (kotlin.math.abs(s) < 0.3) "matches Oura" else "reads ${Fmt.one(kotlin.math.abs(s))} bpm ${if (s > 0) "higher" else "lower"}")
+                        }
+                        br.num("hrv_ratio")?.let { r ->
+                            val pct = ((r - 1.0) * 100).toInt()
+                            KeyValue("HRV", if (kotlin.math.abs(pct) < 2) "matches Oura" else "reads ${kotlin.math.abs(pct)}% ${if (pct > 0) "higher" else "lower"}")
+                        }
+                        br.num("breath")?.let { s ->
+                            KeyValue("Breathing rate", if (kotlin.math.abs(s) < 0.2) "matches Oura" else "reads ${Fmt.one(kotlin.math.abs(s))}/min ${if (s > 0) "higher" else "lower"}")
+                        }
+                        Note(
+                            "This app measures heart rate and HRV its own way. For its first two weeks it compares its nights " +
+                                "with your last Oura nights and moves its readings onto Oura's scale, so your baselines don't " +
+                                "mistake a new method for a change in you. Then it stops adjusting, so real changes still show.",
+                        )
                     }
                 }
             }

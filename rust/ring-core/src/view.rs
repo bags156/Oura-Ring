@@ -1693,6 +1693,19 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         d.restored_min = Some(s.restored);
     }
     let first_own = own.keys().next().copied();
+    // line this app's own nightly readings up with the Oura history they follow, so the
+    // baselines (resting HR, HRV balance) don't read a change of method as a change in you
+    let bridge = {
+        let before: Vec<&Day> = imported
+            .iter()
+            .filter(|d| d.imported && first_own.is_none_or(|f0| d.day < f0))
+            .collect();
+        let mine: Vec<&Day> = own.values().collect();
+        calib::Bridge::fit(&before, &mine)
+    };
+    for d in own.values_mut() {
+        bridge.apply(d);
+    }
     let mut all: BTreeMap<i64, Day> = imported
         .into_iter()
         .filter(|d| first_own.is_none_or(|f0| d.day < f0))
@@ -2449,6 +2462,14 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
             })),
             "gait_packets": gait.len(),
             "staging_preference": staging_pref,
+            "bridge": {
+                "nights": bridge.nights,
+                "of": calib::BRIDGE_NIGHTS,
+                "oura_nights": bridge.oura_nights,
+                "lowest_hr": bridge.shift.get("lowest_hr"),
+                "hrv_ratio": bridge.shift.get("avg_hrv"),
+                "breath": bridge.shift.get("breath"),
+            },
         },
         "sleep_debt": summary["sleep_debt"],
         "symptoms": summary["symptoms"],

@@ -820,6 +820,9 @@ pub fn default_sub(score: &str, key: &str, f: &Feats) -> Option<f64> {
             );
             base - (15.0 * (g("mid_reg").unwrap_or(0.0) - 0.5).max(0.0)).min(15.0)
         }
+        // Above your average Oura takes about 7 points per bpm: on a real account, +0.4 bpm
+        // gave 75, +3 gave ~60 and +8.8 gave 13 (Dec 2026). The older, gentler curve gave
+        // 45 for that last night.
         ("readiness", "resting_heart_rate") => match g("rhr_delta") {
             Some(d) => pw(
                 d,
@@ -827,12 +830,14 @@ pub fn default_sub(score: &str, key: &str, f: &Feats) -> Option<f64> {
                     (-15.0, 50.0),
                     (-10.0, 80.0),
                     (-6.0, 95.0),
-                    (-2.0, 100.0),
-                    (1.0, 95.0),
-                    (3.0, 85.0),
-                    (5.0, 70.0),
-                    (8.0, 50.0),
-                    (12.0, 25.0),
+                    (-4.0, 100.0),
+                    (-2.0, 91.0),
+                    (0.0, 81.0),
+                    (1.0, 75.0),
+                    (3.0, 61.0),
+                    (5.0, 47.0),
+                    (9.0, 12.0),
+                    (12.0, 5.0),
                 ],
             ),
             None => {
@@ -1166,6 +1171,79 @@ const WARMUP_DRIVERS: &[&str] = &[
     "easy_days7",
     "act_bal_ratio",
 ];
+
+// ── bridge: this app's own readings onto Oura's scale ─────────────────────────
+
+/// Nightly readings that this app measures differently from Oura (its own beat detection
+/// and windows), and so get lined up with your Oura history after you switch.
+/// Temperature isn't here: both sides already report it as a deviation from your own baseline.
+pub const BRIDGED: &[&str] = &["lowest_hr", "avg_hrv", "breath"];
+/// How many nights on each side are compared; after this many of its own nights the
+/// bridge stops moving, so a real change later on still shows.
+pub const BRIDGE_NIGHTS: usize = 14;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Bridge {
+    /// per reading: amount subtracted from this app's value (bpm, breaths/min), or for HRV
+    /// the ratio it is divided by
+    pub shift: BTreeMap<String, f64>,
+    /// this app's own nights the bridge is built on (≤ BRIDGE_NIGHTS)
+    pub nights: usize,
+    /// Oura nights it compares against
+    pub oura_nights: usize,
+}
+
+fn reading(d: &Day, key: &str) -> Option<f64> {
+    match key {
+        "lowest_hr" => d.lowest_hr,
+        "avg_hrv" => d.avg_hrv,
+        "breath" => d.breath,
+        _ => None,
+    }
+    .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+impl Bridge {
+    /// Compare this app's first nights (`own`, oldest first) with the last Oura nights
+    /// before them (`oura`). The difference in medians is shrunk toward zero while there
+    /// are few nights (n / (n + 2)), so three nights move it a little and two weeks most
+    /// of the way. Needs 3 of this app's nights and 7 of Oura's.
+    pub fn fit(oura: &[&Day], own: &[&Day]) -> Bridge {
+        let mut b = Bridge::default();
+        for key in BRIDGED {
+            let o: Vec<f64> = oura.iter().rev().filter_map(|d| reading(d, key)).take(BRIDGE_NIGHTS).collect();
+            let a: Vec<f64> = own.iter().filter_map(|d| reading(d, key)).take(BRIDGE_NIGHTS).collect();
+            b.nights = b.nights.max(a.len());
+            b.oura_nights = b.oura_nights.max(o.len());
+            let (Some(mo), Some(ma)) = (median(&o), median(&a)) else { continue };
+            if o.len() < 7 || a.len() < 3 {
+                continue;
+            }
+            let k = a.len() as f64 / (a.len() as f64 + 2.0);
+            let shift = if *key == "avg_hrv" {
+                // HRV methods differ by a factor more than by an amount
+                (ma / mo).max(0.2).min(5.0).powf(k)
+            } else {
+                (ma - mo) * k
+            };
+            b.shift.insert(key.to_string(), (shift * 1000.0).round() / 1000.0);
+        }
+        b
+    }
+
+    /// Put one of this app's nights on Oura's scale.
+    pub fn apply(&self, d: &mut Day) {
+        if let (Some(v), Some(s)) = (d.lowest_hr, self.shift.get("lowest_hr")) {
+            d.lowest_hr = Some(v - s);
+        }
+        if let (Some(v), Some(s)) = (d.avg_hrv, self.shift.get("avg_hrv")) {
+            d.avg_hrv = Some(v / s);
+        }
+        if let (Some(v), Some(s)) = (d.breath, self.shift.get("breath")) {
+            d.breath = Some(v - s);
+        }
+    }
+}
 
 /// Days of history before a part-score can be tuned with a straight line.
 pub const LINE_MIN_DAYS: usize = 8;
@@ -2353,6 +2431,37 @@ mod tests {
         assert!(err < 0.5 && base > 2.0, "fit {err:.2} vs built-in {base:.2}, {w:?}");
         // the second part barely counts in the truth
         assert!(w[1] < w[0] / 3.0, "{w:?}");
+    }
+
+    #[test]
+    fn bridge_lines_up_a_new_method_with_oura_history() {
+        let day = |i: i64, hr: f64, hrv: f64| Day {
+            day: i,
+            lowest_hr: Some(hr),
+            avg_hrv: Some(hrv),
+            breath: Some(14.5),
+            ..Default::default()
+        };
+        // a month of Oura nights around 60 bpm / HRV 30, then this app's own nights that
+        // read 3 bpm higher and HRV 30 % higher for the same body
+        let oura: Vec<Day> = (0..30).map(|i| day(i, 60.0 + (i % 3) as f64, 30.0 + (i % 5) as f64)).collect();
+        let own: Vec<Day> = (30..60).map(|i| day(i, 63.0 + (i % 3) as f64, 1.3 * (30.0 + (i % 5) as f64))).collect();
+        let o: Vec<&Day> = oura.iter().collect();
+        let a: Vec<&Day> = own.iter().collect();
+        assert!(Bridge::fit(&o, &a[..2]).shift.is_empty(), "two nights are too few");
+        let b3 = Bridge::fit(&o, &a[..3]);
+        let b = Bridge::fit(&o, &a);
+        assert_eq!(b.nights, BRIDGE_NIGHTS);
+        let hr = b.shift["lowest_hr"];
+        assert!(b3.shift["lowest_hr"] < hr && hr > 2.4 && hr <= 3.0, "{b3:?} {b:?}");
+        assert!((b.shift["avg_hrv"] - 1.3f64.powf(14.0 / 16.0)).abs() < 0.03, "{b:?}");
+        assert!(b.shift["breath"].abs() < 1e-9);
+        let mut d = day(61, 64.0, 39.0);
+        b.apply(&mut d);
+        assert!((d.lowest_hr.unwrap() - (64.0 - hr)).abs() < 1e-9);
+        assert!(d.avg_hrv.unwrap() < 33.0);
+        // no Oura history: nothing to line up with
+        assert!(Bridge::fit(&o[..5], &a).shift.is_empty());
     }
 
     #[test]
