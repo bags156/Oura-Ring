@@ -1,0 +1,17 @@
+# Gradle / Android
+.gradle/
+build/
+/local.properties
+*.iml
+.idea/
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+# Rust
+rust/target/
+# never commit ring keys or ring data
+*.key
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,6 @@
+[bindings.kotlin]
+package_name = "io.github.bags156.oura.core"
+cdylib_name = "ringcore"
+# Android flavour: SystemCleaner on API 33+, JNA's cleaner below, with SDK checks
+# the Android linter understands.
+android = true
