@@ -56,7 +56,13 @@ On the synthetic test export it reaches 93% (baseline 67%). Real nights will be 
 - **Weights** that combine part-scores into a score: from **10 days**, fitted to Oura's own part-scores with a pull toward the built-in weights, its strength chosen on held-out days.
 - Every piece is used only when it beats the built-in version on days it didn't learn from.
 
-On one real account with 15 days (Dec 2026), tuning each morning only on the days before it gave: sleep 1.6 points from Oura (built-in 6.1), readiness 7.7 (11.6), activity 2.0 (3.0). Readiness misses most on unusually bad nights until it has seen a few.
+On one real account with 15 days (Dec 2026), tuning each morning only on the days before it gave: sleep 1.6 points from Oura (built-in 6.1), readiness 4.7 (8.1), activity 2.0 (3.0). The readiness figure includes a stricter built-in resting-heart-rate curve (about 7 points per bpm above your average) that was set from that same account, so it flatters the test a little.
+
+### Switching from the Oura app to direct ring mode
+
+This app measures heart rate, HRV and breathing from the ring's raw beats with its own methods, so its numbers can sit a little above or below Oura's for the same night. Because readiness compares each night with your baseline, and that baseline starts as your Oura history, even a 2 bpm difference in method would look like a bad night every night (resting heart rate alone moves about 7 points per bpm).
+
+So for its first 14 nights in direct mode, the app compares its own readings with your last 14 Oura nights and shifts them onto Oura's scale: resting heart rate and breathing by the difference in medians, HRV by their ratio. The shift is shrunk while there are few nights (n / (n + 2)) and needs at least 3. After 14 nights it stops moving, so a real change later on still shows. Temperature isn't shifted: both report it as a deviation from your own baseline. The calibration screen shows the shift as *Lining up with Oura*.
 
 Without calibration, the scores are reconstructions with the right structure. With it, the screen shows each score's held-out error, side by side with the built-in curves' error on the same days.
 
