@@ -409,6 +409,15 @@ pub fn engineer(days: &[Day], need_h: f64) -> Vec<Feats> {
                     }
                 }
             }
+            // last night against the week before it: in a new account's first months
+            // Oura's HRV balance follows this far more closely (r = 0.72 on a real
+            // account, vs −0.2 for the 3-month comparison)
+            let week: Vec<f64> = (t - 7..t).filter_map(get).filter_map(|p| p.avg_hrv).collect();
+            if let (Some(last), true) = (d.avg_hrv, week.len() >= 3) {
+                if let Some(b) = mean(&week).filter(|b| *b > 0.0) {
+                    put("hrv_vs_week_pct", Some((last - b) / b * 100.0));
+                }
+            }
         }
         put("temp_dev", d.temp_dev);
         if d.total_sleep_min.is_some() {
@@ -606,6 +615,8 @@ pub const SPECS: &[Spec] = &[
         cands: &[
             (&["hrv_bal_pct"], Kind::Mono),
             (&["hrv_bal_pct"], Kind::Emp),
+            (&["hrv_vs_week_pct"], Kind::Mono),
+            (&["hrv_bal_pct", "hrv_vs_week_pct"], Kind::Lin),
         ],
     },
     Spec {
@@ -2431,6 +2442,16 @@ mod tests {
         assert!(err < 0.5 && base > 2.0, "fit {err:.2} vs built-in {base:.2}, {w:?}");
         // the second part barely counts in the truth
         assert!(w[1] < w[0] / 3.0, "{w:?}");
+    }
+
+    #[test]
+    fn hrv_against_the_week_before() {
+        let days: Vec<Day> = (0..10)
+            .map(|i| Day { day: 100 + i, avg_hrv: Some(if i == 9 { 36.0 } else { 30.0 }), ..Default::default() })
+            .collect();
+        let f = engineer(&days, 8.0);
+        assert!((f[9]["hrv_vs_week_pct"] - 20.0).abs() < 1e-9, "{:?}", f[9].get("hrv_vs_week_pct"));
+        assert!(f[2].get("hrv_vs_week_pct").is_none(), "needs 3 nights before it");
     }
 
     #[test]
