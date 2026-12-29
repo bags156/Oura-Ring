@@ -58,6 +58,8 @@ On the synthetic test export it reaches 93% (baseline 67%). Real nights will be 
 
 On one real account with 15 days (Dec 2026), tuning each morning only on the days before it gave: sleep 1.6 points from Oura (built-in 6.1), readiness 4.7 (8.1), activity 2.0 (3.0). The readiness figure includes a stricter built-in resting-heart-rate curve (about 7 points per bpm above your average) that was set from that same account, so it flatters the test a little.
 
+With 22 days (Dec 29), over 14 mornings: readiness 3.7 points (79 % within 5), sleep 1.6 (100 %), activity 2.6 (92 %), steps about 10 % (median). The 7 mornings after that change were new data: readiness 2.7, sleep 1.7, activity 3.2. Those sleep figures use Oura's sleep stages. Re-scored with this app's own stages (its model trained only on earlier nights, 68 % epoch agreement with Oura), the sleep score was 4.0 points off over 10 nights: the realistic figure for direct ring mode. HRV balance can also use last night against the week before, which in a new account's first months follows Oura better (r = 0.72) than the 3-month comparison.
+
 ### Switching from the Oura app to direct ring mode
 
 This app measures heart rate, HRV and breathing from the ring's raw beats with its own methods, so its numbers can sit a little above or below Oura's for the same night. Because readiness compares each night with your baseline, and that baseline starts as your Oura history, even a 2 bpm difference in method would look like a bad night every night (resting heart rate alone moves about 7 points per bpm).
