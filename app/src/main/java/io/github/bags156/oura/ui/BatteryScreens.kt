@@ -1,22 +1,42 @@
 package io.github.bags156.oura.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,7 +47,9 @@ import io.github.bags156.oura.data.bool
 import io.github.bags156.oura.data.num
 import org.json.JSONObject
 
-/** Body battery colour: green when charged, amber in the middle, red when low. */
+// ── level → colour and words ─────────────────────────────────────────────────
+
+/** Green when charged, amber in the middle, red when low. */
 fun energyColor(level: Double?): Color = when {
     level == null -> Palette.TextDim
     level >= 60 -> Palette.Good
@@ -35,51 +57,128 @@ fun energyColor(level: Double?): Color = when {
     else -> Palette.Bad
 }
 
+private fun energyWord(level: Double?): String = when {
+    level == null -> "—"
+    level >= 75 -> "Charged"
+    level >= 50 -> "Steady"
+    level >= 25 -> "Running low"
+    else -> "Drained"
+}
+
+/** The chart's fill runs green at the top, amber in the middle, red at the bottom. */
+private val levelStops = arrayOf(0f to Palette.Good, 0.45f to Palette.Warn, 1f to Palette.Bad)
+
 private fun JSONObject.levels(): List<Double?> {
     val a = optJSONArray("levels") ?: return emptyList()
     return (0 until a.length()).map { if (a.isNull(it)) null else a.optDouble(it) }
 }
 
-/** The level a day card shows: right now for today, otherwise where the day ended. */
-private fun shownLevel(day: DayView, now: JSONObject?): Double? {
-    val b = day.j.optJSONObject("body_battery") ?: return null
+private fun JSONObject.ranges(key: String): List<IntRange> {
+    val a = optJSONArray(key) ?: return emptyList()
+    return (0 until a.length()).mapNotNull { i -> a.optJSONArray(i)?.let { it.optInt(0) until it.optInt(1) } }
+}
+
+private fun battery(day: DayView?): JSONObject? = day?.j?.optJSONObject("body_battery")
+
+/** The level a day shows: right now for today, otherwise where the day ended. */
+private fun shownLevel(day: DayView, view: AppView?): Double? {
+    val b = battery(day) ?: return null
+    val now = view?.j?.optJSONObject("body_battery")
     return if (day.isToday && now != null && !now.bool("stale")) now.num("level") else b.num("end")
 }
 
-/** The day's level by quarter-hour, midnight to midnight, on a fixed 0–100 scale. */
+private fun weekday(ymd: String): String = runCatching {
+    java.time.LocalDate.parse(ymd).dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault())
+}.getOrDefault(ymd.takeLast(2))
+
+private fun signed(v: Double?): String = when {
+    v == null -> "—"
+    v >= 0 -> "+${v.toInt()}"
+    else -> "−${(-v).toInt()}"
+}
+
+// ── pieces ───────────────────────────────────────────────────────────────────
+
+/** A battery that fills to the level, in the level's colour. */
 @Composable
-fun BatteryChart(levels: List<Double?>, modifier: Modifier = Modifier, height: Dp = 96.dp, hours: Boolean = false) {
+fun BatteryGlyph(level: Double?, modifier: Modifier = Modifier, width: Dp = 22.dp, height: Dp = 40.dp) {
+    val c = energyColor(level)
+    Canvas(modifier.size(width, height)) {
+        val nubH = size.height * 0.08f
+        val nubW = size.width * 0.42f
+        val stroke = 2.dp.toPx()
+        val body = Size(size.width - stroke, size.height - nubH - stroke)
+        val top = nubH + stroke / 2
+        drawRoundRect(c.copy(alpha = 0.9f), Offset((size.width - nubW) / 2, 0f), Size(nubW, nubH + 1f), CornerRadius(2f, 2f))
+        drawRoundRect(Palette.TextFaint, Offset(stroke / 2, top), body, CornerRadius(5.dp.toPx()), style = Stroke(stroke))
+        val inset = stroke * 1.8f
+        val inner = Size(body.width - inset * 2 + stroke, body.height - inset * 2 + stroke)
+        val fillH = inner.height * ((level ?: 0.0).coerceIn(0.0, 100.0) / 100.0).toFloat()
+        if (fillH > 0f) {
+            drawRoundRect(
+                c,
+                Offset(stroke / 2 + inset - stroke / 2, top + inset - stroke / 2 + inner.height - fillH),
+                Size(inner.width, fillH),
+                CornerRadius(3.dp.toPx()),
+            )
+        }
+    }
+}
+
+/**
+ * The day's level by quarter-hour, midnight to midnight, on a fixed 0–100 scale: filled
+ * with the level's colour (green high → red low), sleep shaded behind, a dot at the
+ * latest level, and optional hour labels.
+ */
+@Composable
+fun BatteryChart(
+    b: JSONObject,
+    modifier: Modifier = Modifier,
+    height: Dp = 96.dp,
+    hours: Boolean = false,
+    activity: Boolean = false,
+) {
+    val levels = b.levels()
+    val sleep = b.ranges("sleep_ranges")
+    val active = if (activity) b.ranges("active_ranges") else emptyList()
     Column(modifier) {
         Canvas(Modifier.fillMaxWidth().height(height)) {
             val w = size.width
             val h = size.height
-            val x = { i: Int -> w * i / 95f }
+            val step = w / 96f
+            val x = { i: Int -> step * i + step / 2 }
             val y = { v: Double -> h - (v.coerceIn(0.0, 100.0) / 100.0 * h).toFloat() }
-            for (g in listOf(25.0, 50.0, 75.0)) {
-                drawLine(Palette.Line, Offset(0f, y(g)), Offset(w, y(g)), strokeWidth = 1f)
+            for (r in sleep) {
+                drawRect(Palette.Sleep.copy(alpha = 0.12f), Offset(step * r.first, 0f), Size(step * (r.last + 1 - r.first), h))
             }
-            // filled area and line, broken where there's no level (future, or no data)
+            for (g in listOf(25.0, 50.0, 75.0)) {
+                drawLine(
+                    Palette.Line,
+                    Offset(0f, y(g)),
+                    Offset(w, y(g)),
+                    strokeWidth = 1f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 6f)),
+                )
+            }
+            val fill = Brush.verticalGradient(*levelStops.map { (f, c) -> f to c.copy(alpha = 0.22f) }.toTypedArray(), startY = 0f, endY = h)
+            val stroke = Brush.verticalGradient(*levelStops, startY = 0f, endY = h)
             var start = -1
             fun flush(end: Int) {
-                if (start < 0 || end - start < 1) return
+                if (start < 0 || end <= start) return
                 val line = Path()
                 val area = Path()
-                for (i in start..end) {
-                    val v = levels[i] ?: continue
-                    if (i == start) {
-                        line.moveTo(x(i), y(v))
-                        area.moveTo(x(i), h)
-                        area.lineTo(x(i), y(v))
-                    } else {
-                        line.lineTo(x(i), y(v))
-                        area.lineTo(x(i), y(v))
-                    }
+                line.moveTo(x(start), y(levels[start]!!))
+                area.moveTo(x(start), h)
+                area.lineTo(x(start), y(levels[start]!!))
+                for (i in start + 1..end) {
+                    val v = levels[i] ?: break
+                    line.lineTo(x(i), y(v))
+                    area.lineTo(x(i), y(v))
                 }
                 area.lineTo(x(end), h)
                 area.close()
-                val c = energyColor(levels[end])
-                drawPath(area, c.copy(alpha = 0.18f))
-                drawPath(line, c, style = Stroke(width = 2.5.dp.toPx()))
+                drawPath(area, fill)
+                drawPath(line, stroke, style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round))
             }
             for (i in levels.indices) {
                 if (levels[i] != null) {
@@ -90,19 +189,34 @@ fun BatteryChart(levels: List<Double?>, modifier: Modifier = Modifier, height: D
                 }
             }
             if (start >= 0) flush(levels.lastIndex)
+            // activity along the bottom edge
+            for (r in active) {
+                drawRoundRect(
+                    Palette.Activity,
+                    Offset(step * r.first, h - 4.dp.toPx()),
+                    Size(step * (r.last + 1 - r.first), 4.dp.toPx()),
+                    CornerRadius(2.dp.toPx()),
+                )
+            }
+            // the latest level
+            levels.indexOfLast { it != null }.takeIf { it >= 0 }?.let { i ->
+                val v = levels[i]!!
+                drawCircle(Palette.Bg, 6.dp.toPx(), Offset(x(i), y(v)))
+                drawCircle(energyColor(v), 4.dp.toPx(), Offset(x(i), y(v)))
+            }
         }
         if (hours) {
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                for ((i, label) in listOf("12a", "6a", "12p", "6p", "12a").withIndex()) {
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                listOf("12a", "6a", "12p", "6p", "12a").forEachIndexed { i, label ->
                     Text(
                         label,
                         style = MaterialTheme.typography.labelSmall,
                         color = Palette.TextFaint,
                         modifier = Modifier.weight(1f),
                         textAlign = when (i) {
-                            0 -> androidx.compose.ui.text.style.TextAlign.Start
-                            4 -> androidx.compose.ui.text.style.TextAlign.End
-                            else -> androidx.compose.ui.text.style.TextAlign.Center
+                            0 -> TextAlign.Start
+                            4 -> TextAlign.End
+                            else -> TextAlign.Center
                         },
                     )
                 }
@@ -111,110 +225,240 @@ fun BatteryChart(levels: List<Double?>, modifier: Modifier = Modifier, height: D
     }
 }
 
-/** Today screen card. */
 @Composable
-fun BodyBatteryCard(nav: Nav, day: DayView, view: AppView) {
-    val b = day.j.optJSONObject("body_battery") ?: return
-    val level = shownLevel(day, view.j.optJSONObject("body_battery"))
-    SectionTitle("Body battery", action = "Details") { nav.push(Screen.BodyBattery) }
-    Card(onClick = { nav.push(Screen.BodyBattery) }) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                level?.let { "${it.toInt()}" } ?: "—",
-                fontSize = 40.sp,
-                fontWeight = FontWeight.Light,
-                color = energyColor(level),
-            )
-            Spacer(Modifier.padding(horizontal = 8.dp))
-            Column(Modifier.weight(1f)) {
-                Text(if (day.isToday) "Right now" else "At the end of the day", style = MaterialTheme.typography.titleSmall)
-                val wake = b.num("wake")
-                val night = b.num("night_charge")
-                Note(
-                    when {
-                        wake != null && night != null -> "Woke at ${wake.toInt()} · ${signed(night)} overnight"
-                        wake != null -> "Woke at ${wake.toInt()}"
-                        else -> "High ${Fmt.int(b.num("high"))} · low ${Fmt.int(b.num("low"))}"
-                    },
-                )
-            }
-        }
-        BatteryChart(b.levels(), Modifier.padding(top = 8.dp), height = 72.dp)
-        if (b.bool("settling")) Note("Still settling: it carries over from day to day, so the first days are a guess.")
+private fun Chip(text: String, color: Color) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelMedium,
+        color = color,
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(color.copy(alpha = 0.12f))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    )
+}
+
+@Composable
+private fun LegendDot(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(8.dp).clip(RoundedCornerShape(2.dp)).background(color))
+        Text("  $label", style = MaterialTheme.typography.labelSmall, color = Palette.TextDim)
     }
 }
 
-private fun signed(v: Double): String = if (v >= 0) "+${v.toInt()}" else "${v.toInt()}"
+// ── Today card ───────────────────────────────────────────────────────────────
+
+@Composable
+fun BodyBatteryCard(nav: Nav, day: DayView, view: AppView) {
+    val b = battery(day) ?: return
+    val level = shownLevel(day, view)
+    SectionTitle("Body battery", action = "Details") { nav.push(Screen.BodyBattery) }
+    Card(onClick = { nav.push(Screen.BodyBattery) }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BatteryGlyph(level)
+            Spacer(Modifier.width(12.dp))
+            Text(level?.let { "${it.toInt()}" } ?: "—", fontSize = 40.sp, fontWeight = FontWeight.Light, color = Palette.Text)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(energyWord(level), style = MaterialTheme.typography.titleSmall, color = energyColor(level))
+                Text(
+                    if (day.isToday) "right now" else "at midnight",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.TextDim,
+                )
+            }
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Chip("${signed(b.num("charged"))} charged", Palette.Good)
+                Chip("${signed(b.num("drained")?.let { -it })} drained", Palette.Activity)
+            }
+        }
+        BatteryChart(b, Modifier.padding(top = 12.dp), height = 64.dp)
+    }
+}
+
+// ── detail screen ────────────────────────────────────────────────────────────
+
+/** One plain sentence on what shaped the day. */
+private fun insight(b: JSONObject, isToday: Boolean): String {
+    val night = b.num("night_charge")
+    val drains = listOf(
+        "activity" to (b.num("drained_activity") ?: 0.0),
+        "stress" to (b.num("drained_stress") ?: 0.0),
+        "just being awake" to (b.num("drained_awake") ?: 0.0),
+    ).maxByOrNull { it.second }
+    val first = when {
+        night == null -> null
+        night >= 50 -> "A strong night: sleep added ${night.toInt()}."
+        night >= 25 -> "Sleep added ${night.toInt()}."
+        else -> "A light recharge overnight: only ${night.toInt().coerceAtLeast(0)}."
+    }
+    val second = drains?.takeIf { it.second >= 5 }?.let { (what, v) ->
+        if (isToday) "So far ${what} has used the most (${v.toInt()})." else "${what.replaceFirstChar { it.uppercase() }} used the most (${v.toInt()})."
+    }
+    return listOfNotNull(first, second).joinToString(" ").ifBlank { "Not enough of the day yet to say much." }
+}
 
 @Composable
 fun BodyBatteryScreen(nav: Nav, view: AppView?) {
     val day = nav.day(view)
-    val b = day?.j?.optJSONObject("body_battery")
+    val b = battery(day)
+    var showHow by remember { mutableStateOf(false) }
     DetailScaffold("Body battery", onBack = { nav.pop() }) {
         if (day == null || b == null) {
             item { Note("No body battery for this day yet: it needs a night of sleep and the day's activity.", Modifier.padding(vertical = 12.dp)) }
             return@DetailScaffold
         }
+        val level = shownLevel(day, view)
         item {
-            val level = shownLevel(day, view?.j?.optJSONObject("body_battery"))
-            Text(Fmt.dayTitle(day.ymd), style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
-            Row(verticalAlignment = Alignment.Bottom) {
-                Text(level?.let { "${it.toInt()}" } ?: "—", fontSize = 56.sp, fontWeight = FontWeight.Light, color = energyColor(level))
-                Text(
-                    if (day.isToday) "  right now" else "  at midnight",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Palette.TextDim,
-                    modifier = Modifier.padding(bottom = 12.dp),
-                )
+            Text(Fmt.dayTitle(day.ymd), style = MaterialTheme.typography.titleMedium, color = Palette.TextDim, modifier = Modifier.padding(top = 4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
+                BatteryGlyph(level, width = 30.dp, height = 54.dp)
+                Spacer(Modifier.width(14.dp))
+                Text(level?.let { "${it.toInt()}" } ?: "—", fontSize = 60.sp, fontWeight = FontWeight.Light)
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text(energyWord(level), style = MaterialTheme.typography.titleMedium, color = energyColor(level))
+                    Text(if (day.isToday) "right now" else "at midnight", style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
+                }
             }
-            Card { BatteryChart(b.levels(), height = 140.dp, hours = true) }
+            Text(insight(b, day.isToday), style = MaterialTheme.typography.bodyLarge, color = Palette.Text)
+            if (b.bool("settling")) Note("Still settling: it carries over from day to day, so the first days are a guess.")
         }
         item {
-            SectionTitle("Overnight")
+            Spacer(Modifier.height(12.dp))
             Card {
-                KeyValue("Before sleep", Fmt.int(b.num("before_sleep")))
-                KeyValue("On waking", Fmt.int(b.num("wake")))
-                b.num("night_charge")?.let { KeyValue("Charged", signed(it)) }
-                Note("Sleep charges it faster when your heart rate is low and your HRV high for you, and in deep sleep; time awake in bed barely charges.")
-            }
-        }
-        item {
-            SectionTitle("Through the day")
-            Card {
-                KeyValue("Highest", Fmt.int(b.num("high")))
-                KeyValue("Lowest", Fmt.int(b.num("low")))
-                KeyValue("Activity", "−${Fmt.int(b.num("drained_activity"))}")
-                if (b.bool("has_stress")) {
-                    KeyValue("Stress", "−${Fmt.int(b.num("drained_stress"))}")
-                    KeyValue("Calm and awake", "−${Fmt.int(b.num("drained_awake"))}")
-                    KeyValue("Restored moments", "+${Fmt.int(b.num("charged_rest"))}")
-                } else {
-                    KeyValue("Being awake", "−${Fmt.int(b.num("drained_awake"))}")
+                BatteryChart(b, height = 150.dp, hours = true, activity = true)
+                val timeline = day.stress?.timeline.orEmpty()
+                if (timeline.any { it != null }) {
+                    Spacer(Modifier.height(10.dp))
+                    StressStrip(timeline)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    LegendDot(Palette.Sleep.copy(alpha = 0.5f), "Sleep")
+                    LegendDot(Palette.Activity, "Activity")
+                    if (timeline.any { it != null }) LegendDot(Palette.Stressed, "Stress")
                 }
             }
         }
         item {
-            SectionTitle("How it works")
-            Card {
-                Note(
-                    "A 0–100 gauge of your energy, like Garmin's Body Battery. Sleep refills it, and so do restored moments " +
-                        "in the day. Activity drains it (about 7 an hour at a brisk walk, 20 at a run), stress drains it (10 an hour " +
-                        "when stressed, 3 when engaged), and being awake drains it a little. It carries over from one day to the next.",
-                )
-                Spacer(Modifier.height(6.dp))
-                Note(
-                    "Garmin's formula isn't public, so this is the app's own version. Oura has no body battery, so there's " +
-                        "nothing to check it against: read it as a guide to how your day is going, not a measurement.",
-                )
-                if (Repository.prefs.cloud) {
-                    Spacer(Modifier.height(6.dp))
-                    Note(
-                        "Oura's API only gives each day's stressed and restored minutes, so the moments are placed using your " +
-                            "heart rate while you're still: the highest readings count as stressed, as many as Oura reported.",
-                    )
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.weight(1f)) {
+                    Card {
+                        Text("Charged", style = MaterialTheme.typography.labelMedium, color = Palette.TextDim)
+                        Text(signed(b.num("charged")), fontSize = 30.sp, fontWeight = FontWeight.Light, color = Palette.Good)
+                        val before = b.num("before_sleep")
+                        val wake = b.num("wake")
+                        Note(
+                            if (before != null && wake != null) "Overnight ${before.toInt()} → ${wake.toInt()}"
+                            else "Sleep ${signed(b.num("charged_sleep"))}",
+                        )
+                        if ((b.num("charged_rest") ?: 0.0) >= 1) Note("Restored moments ${signed(b.num("charged_rest"))}")
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    Card {
+                        Text("Drained", style = MaterialTheme.typography.labelMedium, color = Palette.TextDim)
+                        Text(signed(b.num("drained")?.let { -it }), fontSize = 30.sp, fontWeight = FontWeight.Light, color = Palette.Activity)
+                        DrainBar(b)
+                    }
+                }
+            }
+        }
+        item {
+            val week = view?.days.orEmpty().take(7).reversed()
+            if (week.count { battery(it) != null } >= 2) {
+                SectionTitle("This week")
+                Card { WeekRanges(week, selected = day.ymd) { ymd -> nav.dayIndex = view?.days?.indexOfFirst { it.ymd == ymd }?.coerceAtLeast(0) ?: 0 } }
+            }
+        }
+        item {
+            Spacer(Modifier.height(12.dp))
+            Card(onClick = { showHow = !showHow }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("How it's worked out", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                    Text(if (showHow) "Hide" else "Show", style = MaterialTheme.typography.labelLarge, color = Palette.Readiness)
+                }
+                AnimatedVisibility(showHow) {
+                    Column(Modifier.padding(top = 8.dp)) {
+                        Note("Sleep refills it, faster when your heart rate is low and HRV high for you, and in deep sleep.")
+                        Note("Stress drains it: about 10 an hour when stressed, 3 when engaged; restored moments give a little back.")
+                        Note("Activity drains it: about 7 an hour at a brisk walk, 20 at a run. Being awake costs a little too.")
+                        Note("It carries over from one day to the next.")
+                        Spacer(Modifier.height(6.dp))
+                        Note("Garmin's formula isn't public, so this is the app's own. Oura has no body battery to check it against: read it as a guide, not a measurement.")
+                        if (Repository.prefs.cloud) {
+                            Note("Oura shares only each day's stressed and restored minutes, so the moments are placed from your heart rate while you're still.")
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(24.dp))
         }
     }
+}
+
+/** What drained the day, as one stacked bar with the amounts underneath. */
+@Composable
+private fun DrainBar(b: JSONObject) {
+    val parts = listOf(
+        Triple("Activity", b.num("drained_activity") ?: 0.0, Palette.Activity),
+        Triple(if (b.bool("has_stress")) "Stress" else "Awake", if (b.bool("has_stress")) b.num("drained_stress") ?: 0.0 else b.num("drained_awake") ?: 0.0, if (b.bool("has_stress")) Palette.Stressed else Palette.TextDim),
+        Triple("Awake", if (b.bool("has_stress")) b.num("drained_awake") ?: 0.0 else 0.0, Palette.TextDim),
+    ).filter { it.second >= 0.5 }
+    val total = parts.sumOf { it.second }.coerceAtLeast(1.0)
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp).height(8.dp).clip(RoundedCornerShape(4.dp)).background(Palette.Line)) {
+        for ((_, v, c) in parts) {
+            Box(Modifier.weight((v / total).toFloat().coerceAtLeast(0.01f)).fillMaxHeight().background(c))
+        }
+    }
+    for ((label, v, c) in parts) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(6.dp).clip(RoundedCornerShape(3.dp)).background(c))
+            Text("  $label ${v.toInt()}", style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
+        }
+    }
+}
+
+/** Seven days: each column runs from the day's low to its high, with the level on waking. */
+@Composable
+private fun WeekRanges(days: List<DayView>, selected: String, onPick: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth().height(130.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        for (d in days) {
+            val b = battery(d)
+            val high = b?.num("high")
+            val low = b?.num("low")
+            val wake = b?.num("wake")
+            val isSel = d.ymd == selected
+            Column(
+                Modifier.weight(1f).fillMaxHeight().clickable { onPick(d.ymd) },
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Canvas(Modifier.weight(1f).width(14.dp)) {
+                    val h = size.height
+                    val y = { v: Double -> h - (v.coerceIn(0.0, 100.0) / 100.0 * h).toFloat() }
+                    drawRoundRect(Palette.Line, Offset.Zero, Size(size.width, h), CornerRadius(size.width / 2))
+                    if (high != null && low != null) {
+                        drawRoundRect(
+                            Brush.verticalGradient(*levelStops, startY = 0f, endY = h),
+                            Offset(0f, y(high)),
+                            Size(size.width, (y(low) - y(high)).coerceAtLeast(size.width)),
+                            CornerRadius(size.width / 2),
+                            alpha = if (isSel) 1f else 0.55f,
+                        )
+                    }
+                    if (wake != null) drawCircle(Palette.Text, size.width * 0.28f, Offset(size.width / 2, y(wake)))
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    weekday(d.ymd),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSel) Palette.Text else Palette.TextFaint,
+                    fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+    Note("Each bar runs from the day's low to its high; the dot is where you woke up.")
 }

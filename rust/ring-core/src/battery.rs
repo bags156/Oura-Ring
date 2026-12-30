@@ -258,6 +258,22 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
         if known.is_empty() {
             continue;
         }
+        // quarter-hour ranges [from, to) within the day, for the chart: asleep, and moving
+        // at MET 3 or more
+        let ranges = |hit: &dyn Fn(&Quarter) -> bool| -> Vec<[usize; 2]> {
+            let mut out: Vec<[usize; 2]> = Vec::new();
+            for k in 0..96usize {
+                if quarters.get(&(day * 96 + k as i64)).is_some_and(hit) {
+                    match out.last_mut() {
+                        Some(r) if r[1] == k => r[1] = k + 1,
+                        _ => out.push([k, k + 1]),
+                    }
+                }
+            }
+            out
+        };
+        let sleep_ranges = ranges(&|q: &Quarter| q.asleep > 0.0);
+        let active_ranges = ranges(&|q: &Quarter| q.asleep == 0.0 && q.met.is_some_and(|m| m >= 3.0));
         let r = |x: f64| x.round();
         days[i]["body_battery"] = json!({
             "levels": levels,
@@ -276,6 +292,8 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
             "drained_awake": r(t.awake),
             // the start level is a guess until a night or two has run through
             "settling": day < first + 2,
+            "sleep_ranges": sleep_ranges,
+            "active_ranges": active_ranges,
             "has_stress": days[i]["stress"]["timeline"].as_array().is_some_and(|a| a.iter().any(|v| v.is_string())),
         });
     }
@@ -333,6 +351,8 @@ mod tests {
         assert!(low <= end && b["charged_sleep"].as_f64().unwrap() > 30.0);
         assert_eq!(now_level["level"].as_f64().unwrap(), end);
         assert_eq!(days[0]["body_battery"]["settling"], true);
+        // asleep 00:00–07:00 of this day (the night started at 23:00 the evening before)
+        assert_eq!(b["sleep_ranges"][0], json!([0, 28]), "{}", b["sleep_ranges"]);
         assert_eq!(days[4]["body_battery"]["settling"], false);
     }
 
