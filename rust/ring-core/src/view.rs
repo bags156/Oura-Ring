@@ -2070,6 +2070,8 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         }));
     }
 
+    let battery_now = crate::battery::attach(&mut days_json, tz, now);
+
     // trends (oldest → newest): your imported Oura history (last year), then this app
     let mut trends: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut push = |k: &'static str, ymd: &str, v: Option<f64>| {
@@ -2439,6 +2441,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         "profile": summary["profile"],
         "goals": { "activity_kcal": base_goal, "steps": step_goal, "activity_kcal_auto": user_goal.is_none() && cal.goal.is_some() },
         "days": days_json,
+        "body_battery": battery_now,
         "trends": trends,
         "calendar": calendar,
         "history": {

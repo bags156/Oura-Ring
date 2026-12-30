@@ -14,6 +14,7 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod battery;
 pub mod calib;
 pub mod cloud;
 pub mod demo;

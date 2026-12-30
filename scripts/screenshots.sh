@@ -137,6 +137,11 @@ for screen in heart readiness stress resilience workout account calendar; do
   shoot "09-cloud-$screen" 6
   scroll_down; shoot "09-cloud-$screen-2" 2
 done
+launch --es source cloud --es demo 1 --es screen battery
+shoot 09-cloud-battery 6
+scroll_down; shoot 09-cloud-battery-2 2
+launch --es source ring --es demo 1 --es screen battery
+shoot 05-battery-ring 6
 launch --es source cloud --es demo 1 --ei daysago 200
 shoot 09-cloud-old-day 10
 
