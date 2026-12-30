@@ -124,3 +124,15 @@ Oura's Cardio Capacity uses a walking test. The app's options:
 - open_oura, `docs/algorithms/score-weights.md`: recovered combiner weights and the calibration approach.
 - Tudor-Locke et al., CADENCE-Adults: walking cadence vs. METs.
 - Uth, Sørensen, Overgaard & Pedersen (2004), *Eur J Appl Physiol* 91:111–115: VO₂max from the HRmax/HRrest ratio.
+
+## Body battery
+
+A 0–100 energy gauge in the spirit of Garmin's Body Battery, which is built on Firstbeat's HRV analysis and isn't public. This one is the app's own, and Oura has nothing to compare it with, so treat it as a guide, not a measurement. It works the same in both modes, quarter-hour by quarter-hour, carrying over from day to day:
+
+- **Sleep charges** toward 100, faster when each 5-minute stretch has a lower heart rate and higher HRV than your usual sleep, and in deep sleep; awake time in bed barely charges. 7½ average hours take you from 30 to about 85.
+- **Daytime stress readings** (awake and still): stressed −10 an hour, engaged −3.2, relaxed −1.2, restored up to +3.2. With no reading (moving, or nothing measured), being awake costs 2.4 an hour.
+- **Activity** costs 0.08 per MET above 2.5 per minute: about −7 for an hour's brisk walk, −22 for an hour's run.
+
+With the Oura app, Oura's API has only each day's stressed and restored minutes, so the moments are placed from your 5-minute heart rate while you're still: quarters are compared with your own awake heart rate over the previous two weeks, and each day the highest are labelled stressed and the lowest restored, as many as Oura reported.
+
+On one real account (21 days, Dec 2026), the level on waking tracked Oura's readiness (r = 0.79) and sleep score (r = 0.66), which is a consistency check, not a validation.

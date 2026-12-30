@@ -247,6 +247,10 @@ fun StressScreen(nav: Nav, view: AppView?) {
                     StressStrip(st.timeline)
                     Spacer(Modifier.height(10.dp))
                     StressLegend()
+                    if (st.j.optString("timeline_source") == "heart_rate") {
+                        Spacer(Modifier.height(6.dp))
+                        Note("Oura shares only the day's totals, so the moments are placed from your heart rate while you were still: the highest readings count as stressed and the lowest as restored, as many as Oura reported.")
+                    }
                 }
             } else {
                 Note("Oura's daily summary: time spent stressed and restored. Oura doesn't share the minute-by-minute timeline.")

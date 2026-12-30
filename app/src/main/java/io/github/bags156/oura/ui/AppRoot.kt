@@ -67,6 +67,7 @@ sealed interface Screen {
     data object Calibration : Screen
     data object Calendar : Screen
     data object OuraAccount : Screen
+    data object BodyBattery : Screen
     data object Compare : Screen
     data class WorkoutDetail(val id: Long) : Screen
 }
@@ -218,6 +219,7 @@ fun AppRoot(nav: Nav = remember { Nav() }) {
             Screen.Compare -> CompareScreen(nav)
             Screen.Calendar -> CalendarScreen(nav, view)
             Screen.OuraAccount -> OuraAccountScreen(nav, view)
+            Screen.BodyBattery -> BodyBatteryScreen(nav, view)
             is Screen.WorkoutDetail -> WorkoutDetailScreen(nav, view, top.id)
         }
         return

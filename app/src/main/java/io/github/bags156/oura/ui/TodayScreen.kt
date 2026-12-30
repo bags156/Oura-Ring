@@ -260,6 +260,9 @@ fun TodayScreen(nav: Nav, view: AppView?) {
             }
         }
 
+        // body battery
+        item { BodyBatteryCard(nav, day, view) }
+
         // heart rate
         item {
             SectionTitle("Heart rate", action = "Details") { nav.push(Screen.Heart) }

@@ -350,6 +350,79 @@ pub fn day_json(journal_path: &str, ymd: &str, tz: f64, now_unix: f64) -> Value 
     v
 }
 
+/// Daytime stress by quarter-hour from the 5-minute heart rate, since Oura's API only
+/// gives each day's totals. Quarters while awake and still (MET ≤ 1.8) are compared with
+/// your own awake heart rate over the previous 14 days (robust z, ≥ 5 days). Each day the
+/// highest quarters are then labelled stressed and the lowest restored, as many as Oura's
+/// own stressed and restored minutes that day; without Oura's totals, z ≥ 1.5 and ≤ −1.
+fn stress_timelines(
+    hr: &[(f64, f64)],
+    history: &[Day],
+    sleep: &[(f64, f64)],
+    tz: f64,
+) -> BTreeMap<i64, Vec<Option<&'static str>>> {
+    let off = tz * 3600.0;
+    let by_day: BTreeMap<i64, &Day> = history.iter().map(|d| (d.day, d)).collect();
+    let asleep = |t: f64| sleep.iter().any(|(a, b)| t >= a - 600.0 && t <= b + 600.0);
+    let mut quarters: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+    for &(t, bpm) in hr {
+        if !asleep(t) {
+            quarters.entry(((t + off) / 900.0).floor() as i64).or_default().push(bpm);
+        }
+    }
+    // (day, slot, median bpm) for still quarters with at least two readings
+    let mut still: BTreeMap<i64, Vec<(usize, f64)>> = BTreeMap::new();
+    for (q, v) in quarters {
+        let (day, slot) = (q.div_euclid(96), q.rem_euclid(96) as usize);
+        let moving = by_day
+            .get(&day)
+            .and_then(|d| d.met_15.get(slot).copied().flatten())
+            .is_some_and(|m| m > 1.8);
+        if v.len() >= 2 && !moving {
+            if let Some(m) = median(v) {
+                still.entry(day).or_default().push((slot, m));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (&day, qs) in &still {
+        let base: Vec<f64> = still.range(day - 14..day).flat_map(|(_, v)| v.iter().map(|x| x.1)).collect();
+        if still.range(day - 14..day).count() < 5 || base.len() < 40 {
+            continue;
+        }
+        let Some(m) = median(base.clone()) else { continue };
+        let mad = (median(base.iter().map(|x| (x - m).abs()).collect()).unwrap_or(1.0) * 1.4826).max(1.0);
+        let mut z: Vec<(usize, f64)> = qs.iter().map(|(s, h)| (*s, (h - m) / mad)).collect();
+        z.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let d = by_day.get(&day);
+        let n_s = d.and_then(|d| d.stressed_min).map(|x| (x / 15.0).round() as usize);
+        let n_r = d.and_then(|d| d.restored_min).map(|x| (x / 15.0).round() as usize);
+        let mut tl: Vec<Option<&'static str>> = vec![None; 96];
+        let n = z.len();
+        for (rank, (slot, zz)) in z.iter().enumerate() {
+            let stressed = match n_s {
+                Some(k) => rank < k && *zz > 0.0,
+                None => *zz >= 1.5,
+            };
+            let restored = match n_r {
+                Some(k) => rank >= n.saturating_sub(k) && *zz < 0.0,
+                None => *zz <= -1.0,
+            };
+            tl[*slot] = Some(if stressed {
+                "stressed"
+            } else if restored {
+                "restored"
+            } else if *zz > 0.0 {
+                "engaged"
+            } else {
+                "relaxed"
+            });
+        }
+        out.insert(day, tl);
+    }
+    out
+}
+
 fn f(v: &Value) -> Option<f64> {
     v.as_f64().filter(|x| x.is_finite())
 }
@@ -653,6 +726,19 @@ pub fn view_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize) ->
         days_json.push(v);
     }
 
+    // daytime stress by quarter-hour (Oura's API only has the day's totals), then the
+    // body battery over all of it
+    let windows: Vec<(f64, f64)> = nights.values().map(|(n, _)| (n.start - tz * 3600.0, n.end - tz * 3600.0)).collect();
+    let timelines = stress_timelines(&hr, &history, &windows, tz);
+    for v in days_json.iter_mut() {
+        let Some(day) = v["ymd"].as_str().and_then(day_number) else { continue };
+        if let (Some(tl), true) = (timelines.get(&day), v["stress"].is_object()) {
+            v["stress"]["timeline"] = json!(tl);
+            v["stress"]["timeline_source"] = json!("heart_rate");
+        }
+    }
+    let battery_now = crate::battery::attach(&mut days_json, tz, now_unix);
+
     // trends (oldest → newest), last year
     let mut trends: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     for d in history.iter().filter(|d| d.day > today - 365) {
@@ -927,6 +1013,7 @@ pub fn view_json(journal_path: &str, tz: f64, now_unix: f64, max_days: usize) ->
         },
         "clock_warnings": [],
         "undated_nights": 0,
+        "body_battery": battery_now,
     })
 }
 

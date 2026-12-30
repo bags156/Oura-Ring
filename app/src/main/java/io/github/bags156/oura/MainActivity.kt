@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
             "calendar" -> nav.push(Screen.Calendar)
             "diagnostics" -> nav.push(Screen.Diagnostics)
             "account" -> nav.push(Screen.OuraAccount)
+            "battery" -> nav.push(Screen.BodyBattery)
         }
     }
 
