@@ -91,6 +91,10 @@ private fun weekday(ymd: String): String = runCatching {
     java.time.LocalDate.parse(ymd).dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault())
 }.getOrDefault(ymd.takeLast(2))
 
+/** What recharged you: the night that ended this morning, plus restored moments. */
+private fun charged(b: JSONObject): Double? =
+    (b.num("night_charge") ?: b.num("charged_sleep"))?.let { it + (b.num("charged_rest") ?: 0.0) }
+
 private fun signed(v: Double?): String = when {
     v == null -> "—"
     v >= 0 -> "+${v.toInt()}"
@@ -160,7 +164,14 @@ fun BatteryChart(
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 6f)),
                 )
             }
-            val fill = Brush.verticalGradient(*levelStops.map { (f, c) -> f to c.copy(alpha = 0.22f) }.toTypedArray(), startY = 0f, endY = h)
+            val latest = levels.lastOrNull { it != null }
+            val top = levels.filterNotNull().maxOrNull()?.let(y) ?: 0f
+            val fill = Brush.verticalGradient(
+                0f to energyColor(latest).copy(alpha = 0.30f),
+                1f to energyColor(latest).copy(alpha = 0.0f),
+                startY = top,
+                endY = h,
+            )
             val stroke = Brush.verticalGradient(*levelStops, startY = 0f, endY = h)
             var start = -1
             fun flush(end: Int) {
@@ -268,7 +279,7 @@ fun BodyBatteryCard(nav: Nav, day: DayView, view: AppView) {
                 )
             }
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Chip("${signed(b.num("charged"))} charged", Palette.Good)
+                Chip("${signed(charged(b))} charged", Palette.Good)
                 Chip("${signed(b.num("drained")?.let { -it })} drained", Palette.Activity)
             }
         }
@@ -327,10 +338,11 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
         item {
             Spacer(Modifier.height(12.dp))
             Card {
-                BatteryChart(b, height = 150.dp, hours = true, activity = true)
                 val timeline = day.stress?.timeline.orEmpty()
-                if (timeline.any { it != null }) {
-                    Spacer(Modifier.height(10.dp))
+                val hasStress = timeline.any { it != null }
+                BatteryChart(b, height = 150.dp, hours = !hasStress, activity = true)
+                if (hasStress) {
+                    Spacer(Modifier.height(8.dp))
                     StressStrip(timeline)
                 }
                 Spacer(Modifier.height(10.dp))
@@ -347,7 +359,7 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
                 Box(Modifier.weight(1f)) {
                     Card {
                         Text("Charged", style = MaterialTheme.typography.labelMedium, color = Palette.TextDim)
-                        Text(signed(b.num("charged")), fontSize = 30.sp, fontWeight = FontWeight.Light, color = Palette.Good)
+                        Text(signed(charged(b)), fontSize = 30.sp, fontWeight = FontWeight.Light, color = Palette.Good)
                         val before = b.num("before_sleep")
                         val wake = b.num("wake")
                         Note(
@@ -432,7 +444,13 @@ private fun WeekRanges(days: List<DayView>, selected: String, onPick: (String) -
             val wake = b?.num("wake")
             val isSel = d.ymd == selected
             Column(
-                Modifier.weight(1f).fillMaxHeight().clickable { onPick(d.ymd) },
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isSel) Palette.SurfaceHi else Color.Transparent)
+                    .clickable { onPick(d.ymd) }
+                    .padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Canvas(Modifier.weight(1f).width(14.dp)) {
@@ -445,10 +463,12 @@ private fun WeekRanges(days: List<DayView>, selected: String, onPick: (String) -
                             Offset(0f, y(high)),
                             Size(size.width, (y(low) - y(high)).coerceAtLeast(size.width)),
                             CornerRadius(size.width / 2),
-                            alpha = if (isSel) 1f else 0.55f,
                         )
                     }
-                    if (wake != null) drawCircle(Palette.Text, size.width * 0.28f, Offset(size.width / 2, y(wake)))
+                    if (wake != null) {
+                        drawCircle(Palette.Bg, size.width * 0.42f, Offset(size.width / 2, y(wake)))
+                        drawCircle(Palette.Text, size.width * 0.28f, Offset(size.width / 2, y(wake)))
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
