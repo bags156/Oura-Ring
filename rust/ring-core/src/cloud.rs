@@ -1133,7 +1133,10 @@ pub fn write_demo(journal_path: &str, days: u32, tz: f64, now_unix: f64) -> Resu
                     "awake",
                 )
             };
-            hr.push(json!({ "bpm": bpm.round(), "source": src, "timestamp": format!("{}+00:00", iso_utc(t)) }));
+            let off = crate::synth::RING_OFF.iter().any(|&(when, from, to)| day == today - when && (from..to).contains(&h));
+            if !off {
+                hr.push(json!({ "bpm": bpm.round(), "source": src, "timestamp": format!("{}+00:00", iso_utc(t)) }));
+            }
             t += 300.0;
         }
     }

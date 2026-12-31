@@ -140,6 +140,11 @@ done
 launch --es source cloud --es demo 1 --es screen battery
 shoot 09-cloud-battery 6
 scroll_down; shoot 09-cloud-battery-2 2
+# the demo ring was off one evening three days ago (no level, starts again that night)
+launch --es source cloud --es demo 1 --es screen battery --ei day 3
+shoot 09-cloud-battery-off 6
+launch --es source cloud --es demo 1 --es screen battery --ei day 2
+shoot 09-cloud-battery-restart 6
 launch --es source ring --es demo 1 --es screen battery
 shoot 05-battery-ring 6
 launch --es source cloud --es demo 1 --ei daysago 200
