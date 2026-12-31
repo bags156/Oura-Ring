@@ -275,7 +275,7 @@ fun TodayScreen(nav: Nav, view: AppView?) {
                         color = Palette.Heart,
                     )
                     Text(
-                        if (nav.dayIndex == 0 && nav.archive == null) " bpm · latest${latest?.optString("hm")?.let { " at $it" } ?: ""}" else " bpm lowest overnight",
+                        if (nav.dayIndex == 0 && nav.archive == null) " bpm · " + latestCaption(latest, day.ymd) else " bpm lowest overnight",
                         color = Palette.TextDim,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.weight(1f),
@@ -466,4 +466,13 @@ fun ScoreHeadline(score: Int?, label: String?, color: androidx.compose.ui.graphi
             Text(label ?: "Not enough data", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Normal)
         }
     }
+}
+
+/** "latest at 16:45", or "last reading yesterday at 16:45" when it isn't from today. */
+private fun latestCaption(latest: org.json.JSONObject?, today: String): String {
+    val hm = latest?.optString("hm")?.takeIf { it.isNotBlank() } ?: return "latest"
+    val date = latest.optString("date")
+    if (date.isBlank() || date == today) return "latest at $hm"
+    val yesterday = runCatching { java.time.LocalDate.parse(today).minusDays(1).toString() }.getOrNull()
+    return if (date == yesterday) "last reading yesterday at $hm" else "last reading $date at $hm"
 }

@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -80,12 +81,44 @@ private fun JSONObject.ranges(key: String): List<IntRange> {
 
 private fun battery(day: DayView?): JSONObject? = day?.j?.optJSONObject("body_battery")
 
-/** The level a day shows: right now for today, otherwise where the day ended. */
+private fun now(view: AppView?): JSONObject? = view?.j?.optJSONObject("body_battery")
+
+/**
+ * The level a day shows: for today, the level at your last reading (none if that was
+ * hours ago); otherwise where the day's readings ended.
+ */
 private fun shownLevel(day: DayView, view: AppView?): Double? {
     val b = battery(day) ?: return null
-    val now = view?.j?.optJSONObject("body_battery")
-    return if (day.isToday && now != null && !now.bool("stale")) now.num("level") else b.num("end")
+    val now = now(view)
+    return if (day.isToday && now != null) now.num("level") else b.num("end")
 }
+
+/** "right now", "as of 3:15 PM", "No readings since 4:45 PM yesterday", "at midnight"… */
+private fun levelCaption(day: DayView, view: AppView?): String {
+    val b = battery(day)
+    val now = now(view)
+    if (day.isToday && now != null) {
+        val asOf = now.num("as_of_unix")
+        val whenText = Fmt.clock(asOf) + when (now.optInt("as_of_day_offset", 0)) {
+            0 -> ""
+            -1 -> " yesterday"
+            else -> " " + asOf?.let {
+                java.time.Instant.ofEpochSecond(it.toLong()).atZone(java.time.ZoneId.systemDefault())
+                    .dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.getDefault())
+            }.orEmpty()
+        }
+        return when (now.optString("reason")) {
+            "no_readings" -> "No readings since $whenText"
+            "needs_night" -> "Starts again after a night with the ring on"
+            else -> if (asOf != null && System.currentTimeMillis() / 1000.0 - asOf > 30 * 60) "as of $whenText" else "right now"
+        }
+    }
+    val endQ = b?.num("end_q") ?: return "No readings"
+    return if (endQ >= 95) "at midnight" else "at " + Fmt.hourOfDay((endQ + 1) / 4.0)
+}
+
+/** Whether the day has any level at all. */
+private fun hasLevels(b: JSONObject): Boolean = b.num("end") != null
 
 private fun weekday(ymd: String): String = runCatching {
     java.time.LocalDate.parse(ymd).dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault())
@@ -144,6 +177,7 @@ fun BatteryChart(
 ) {
     val levels = b.levels()
     val sleep = b.ranges("sleep_ranges")
+    val off = b.ranges("off_ranges")
     val active = if (activity) b.ranges("active_ranges") else emptyList()
     Column(modifier) {
         Canvas(Modifier.fillMaxWidth().height(height)) {
@@ -154,6 +188,18 @@ fun BatteryChart(
             val y = { v: Double -> h - (v.coerceIn(0.0, 100.0) / 100.0 * h).toFloat() }
             for (r in sleep) {
                 drawRect(Palette.Sleep.copy(alpha = 0.12f), Offset(step * r.first, 0f), Size(step * (r.last + 1 - r.first), h))
+            }
+            // no readings: faint stripes, no line
+            for (r in off) {
+                val x0 = step * r.first
+                val x1 = step * (r.last + 1)
+                clipRect(x0, 0f, x1, h) {
+                    var sx = x0 - h
+                    while (sx < x1) {
+                        drawLine(Palette.TextFaint.copy(alpha = 0.18f), Offset(sx, h), Offset(sx + h, 0f), strokeWidth = 1.5f)
+                        sx += 9.dp.toPx()
+                    }
+                }
             }
             for (g in listOf(25.0, 50.0, 75.0)) {
                 drawLine(
@@ -263,6 +309,7 @@ private fun LegendDot(color: Color, label: String) {
 fun BodyBatteryCard(nav: Nav, day: DayView, view: AppView) {
     val b = battery(day) ?: return
     val level = shownLevel(day, view)
+    val any = hasLevels(b)
     SectionTitle("Body battery", action = "Details") { nav.push(Screen.BodyBattery) }
     Card(onClick = { nav.push(Screen.BodyBattery) }) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -271,19 +318,17 @@ fun BodyBatteryCard(nav: Nav, day: DayView, view: AppView) {
             Text(level?.let { "${it.toInt()}" } ?: "—", fontSize = 40.sp, fontWeight = FontWeight.Light, color = Palette.Text)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(energyWord(level), style = MaterialTheme.typography.titleSmall, color = energyColor(level))
-                Text(
-                    if (day.isToday) "right now" else "at midnight",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.TextDim,
-                )
+                Text(if (level == null) "No reading" else energyWord(level), style = MaterialTheme.typography.titleSmall, color = energyColor(level))
+                Text(levelCaption(day, view), style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
             }
-            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Chip("${signed(charged(b))} charged", Palette.Good)
-                Chip("${signed(b.num("drained")?.let { -it })} drained", Palette.Activity)
+            if (any) {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Chip("${signed(charged(b))} charged", Palette.Good)
+                    Chip("${signed(b.num("drained")?.let { -it })} drained", Palette.Activity)
+                }
             }
         }
-        BatteryChart(b, Modifier.padding(top = 12.dp), height = 64.dp)
+        if (any) BatteryChart(b, Modifier.padding(top = 12.dp), height = 64.dp)
     }
 }
 
@@ -291,6 +336,9 @@ fun BodyBatteryCard(nav: Nav, day: DayView, view: AppView) {
 
 /** One plain sentence on what shaped the day. */
 private fun insight(b: JSONObject, isToday: Boolean): String {
+    if (!hasLevels(b)) {
+        return "There's no level without readings. It starts again from the next night you wear your ring: a full night's readings decide most of the morning level."
+    }
     val night = b.num("night_charge")
     val drains = listOf(
         "activity" to (b.num("drained_activity") ?: 0.0),
@@ -328,12 +376,15 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
                 Text(level?.let { "${it.toInt()}" } ?: "—", fontSize = 60.sp, fontWeight = FontWeight.Light)
                 Spacer(Modifier.width(12.dp))
                 Column {
-                    Text(energyWord(level), style = MaterialTheme.typography.titleMedium, color = energyColor(level))
-                    Text(if (day.isToday) "right now" else "at midnight", style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
+                    Text(if (level == null) "No reading" else energyWord(level), style = MaterialTheme.typography.titleMedium, color = energyColor(level))
+                    Text(levelCaption(day, view), style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
                 }
             }
             Text(insight(b, day.isToday), style = MaterialTheme.typography.bodyLarge, color = Palette.Text)
-            if (b.bool("settling")) Note("Still settling: it carries over from day to day, so the first days are a guess.")
+            when {
+                b.bool("restarted") -> Note("Started again last night after a stretch with no readings. The evening level before it is a typical one, so the morning figure can be a few points off.")
+                b.bool("settling") -> Note("First night: it started from a typical evening level, so the morning figure can be a few points off.")
+            }
         }
         item {
             Spacer(Modifier.height(12.dp))
@@ -350,10 +401,11 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
                     LegendDot(Palette.Sleep.copy(alpha = 0.5f), "Sleep")
                     LegendDot(Palette.Activity, "Activity")
                     if (timeline.any { it != null }) LegendDot(Palette.Stressed, "Stress")
+                    if (b.ranges("off_ranges").isNotEmpty()) LegendDot(Palette.TextFaint.copy(alpha = 0.4f), "No readings")
                 }
             }
         }
-        item {
+        if (hasLevels(b)) item {
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(Modifier.weight(1f)) {
@@ -397,7 +449,7 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
                         Note("Sleep refills it, faster when your heart rate is low and HRV high for you, and in deep sleep.")
                         Note("Stress drains it: about 10 an hour when stressed, 3 when engaged; restored moments give a little back.")
                         Note("Activity drains it: about 7 an hour at a brisk walk, 20 at a run. Being awake costs a little too.")
-                        Note("It carries over from one day to the next.")
+                        Note("It carries over from one day to the next, and only moves on readings from your ring. While it's off there's no level; a short break (under 3 hours) costs what being awake would, and after a longer one it starts again from the next night you wear it.")
                         Spacer(Modifier.height(6.dp))
                         Note("Garmin's formula isn't public, so this is the app's own. Oura has no body battery to check it against: read it as a guide, not a measurement.")
                         if (Repository.prefs.cloud) {

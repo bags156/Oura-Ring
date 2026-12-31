@@ -397,6 +397,9 @@ fn q(s: &str) -> String {
 
 /// Generate `n_days` of history ending on `last_day` (days since epoch), in
 /// `tz_hours`, as an Oura export ZIP at `path`.
+/// Stretches the synthetic ring is off: (days before today, from hour, to hour), local.
+pub const RING_OFF: [(i64, f64, f64); 2] = [(1, 13.0, 14.0), (3, 17.5, 21.75)];
+
 pub fn write_export(
     path: &str,
     n_days: u32,
@@ -658,7 +661,17 @@ pub fn write_export(
                 opt(d.temp_dev)
             );
         }
-        let met = json!({ "interval": 60.0, "items": r.met.iter().map(|m| (m * 10.0).round() / 10.0).collect::<Vec<_>>(), "timestamp": iso(d.day as f64 * 86_400.0 + 4.0 * 3600.0, tz_hours) });
+        // the ring comes off now and then: charging for an hour yesterday afternoon, and
+        // left off one evening three days ago (Oura reports MET 0.1 while it's off)
+        let mut minutes = r.met.clone();
+        for (when, from_h, to_h) in RING_OFF {
+            if d.day == last_day - when {
+                for m in minutes.iter_mut().take(((to_h - 4.0) * 60.0) as usize).skip(((from_h - 4.0) * 60.0) as usize) {
+                    *m = 0.1;
+                }
+            }
+        }
+        let met = json!({ "interval": 60.0, "items": minutes.iter().map(|m| (m * 10.0).round() / 10.0).collect::<Vec<_>>(), "timestamp": iso(d.day as f64 * 86_400.0 + 4.0 * 3600.0, tz_hours) });
         act_csv += &format!(
             "a{i};;{};{};;{};{};{};{};{};{};{};{};{};{};{};{date};{ts}\n",
             d.oura

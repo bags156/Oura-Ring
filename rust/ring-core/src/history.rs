@@ -352,6 +352,9 @@ struct Builder {
     tz_hours: f64,
     /// per main night: signals + Oura's 30-second stages (for the staging model)
     nights: Vec<(i64, NightSignals, Vec<u8>)>,
+    /// 15-minute MET for the small hours (00:00–04:00) of a day, from the activity
+    /// record of the day before (Oura's activity day runs 04:00 to 04:00)
+    met_head: BTreeMap<i64, Vec<Option<f64>>>,
 }
 
 /// Everything parsed from an export.
@@ -477,6 +480,7 @@ impl Builder {
                         .as_array()
                         .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
                 });
+                let class = digits(cell(&r, &["class5min"]));
                 let day = self.day(d);
                 day.steps = num(&r, &["steps"]);
                 day.active_kcal = num(&r, &["activecalories", "activityburn"]);
@@ -514,18 +518,35 @@ impl Builder {
                             train += m;
                         }
                     }
-                    // 15-minute average MET by clock time (for the activity timeline)
+                    // 15-minute average MET by clock time (for the activity timeline and
+                    // body battery), over the minutes the ring was worn: Oura marks time
+                    // off the finger as class 0 (MET 0.1) and pads the rest of the day
+                    // past the last sync with MET 0.9 beyond the end of the class string.
+                    // Minutes past midnight belong to the next day.
                     let start = met_start_min.unwrap_or(240.0);
-                    let mut sums = [(0.0f64, 0u32); 96];
+                    let mut sums = [[(0.0f64, 0u32); 96]; 2];
                     for (i, m) in items.iter().enumerate() {
-                        let b = (((start + i as f64) as i64).rem_euclid(1440) / 15) as usize;
-                        sums[b].0 += m;
-                        sums[b].1 += 1;
+                        let worn = if class.is_empty() {
+                            *m >= 0.5
+                        } else {
+                            class.get(i / 5).is_some_and(|c| *c != 0)
+                        };
+                        if !worn {
+                            continue;
+                        }
+                        let minute = (start + i as f64) as i64;
+                        let (next, b) = (minute >= 1440, (minute.rem_euclid(1440) / 15) as usize);
+                        sums[next as usize][b].0 += m;
+                        sums[next as usize][b].1 += 1;
                     }
-                    day.met_15 = sums
-                        .iter()
-                        .map(|(s, n)| (*n > 0).then(|| (s / *n as f64 * 10.0).round() / 10.0))
-                        .collect();
+                    let avg = |s: &[(f64, u32); 96]| -> Vec<Option<f64>> {
+                        s.iter()
+                            .map(|(s, n)| (*n > 0).then(|| (s / *n as f64 * 10.0).round() / 10.0))
+                            .collect()
+                    };
+                    day.met_15 = avg(&sums[0]);
+                    self.met_head.insert(d + 1, avg(&sums[1]));
+                    let day = self.day(d);
                     day.met_basis = Some(basis);
                     day.kcal_per_kg = Some(kcal);
                     day.medium_min = day.medium_min.or(Some(med));
@@ -750,6 +771,18 @@ impl Builder {
                 }
             }
         }
+        for (d, head) in std::mem::take(&mut self.met_head) {
+            if let Some(day) = self.days.get_mut(&d) {
+                if day.met_15.is_empty() {
+                    day.met_15 = vec![None; 96];
+                }
+                for (slot, m) in day.met_15.iter_mut().zip(head) {
+                    if slot.is_none() {
+                        *slot = m;
+                    }
+                }
+            }
+        }
         let mut days: Vec<Day> = self.days.into_values().collect();
         if trends {
             scale_trends_units(&mut days);
@@ -831,6 +864,7 @@ pub fn parse_groups(groups: Vec<(String, Vec<Row>)>, tz_hours: f64) -> Result<Pa
         files: vec![],
         tz_hours,
         nights: vec![],
+        met_head: BTreeMap::new(),
     };
     let mut trends = false;
     let mut parsed: Vec<(Kind, String, Vec<Row>)> = Vec::new();
