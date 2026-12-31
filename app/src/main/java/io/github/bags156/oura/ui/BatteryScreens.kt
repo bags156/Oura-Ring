@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +47,7 @@ import io.github.bags156.oura.data.DayView
 import io.github.bags156.oura.data.Repository
 import io.github.bags156.oura.data.bool
 import io.github.bags156.oura.data.num
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 // ── level → colour and words ─────────────────────────────────────────────────
@@ -79,7 +81,7 @@ private fun JSONObject.ranges(key: String): List<IntRange> {
     return (0 until a.length()).mapNotNull { i -> a.optJSONArray(i)?.let { it.optInt(0) until it.optInt(1) } }
 }
 
-private fun battery(day: DayView?): JSONObject? = day?.j?.optJSONObject("body_battery")
+internal fun battery(day: DayView?): JSONObject? = day?.j?.optJSONObject("body_battery")
 
 private fun now(view: AppView?): JSONObject? = view?.j?.optJSONObject("body_battery")
 
@@ -174,6 +176,7 @@ fun BatteryChart(
     height: Dp = 96.dp,
     hours: Boolean = false,
     activity: Boolean = false,
+    checkins: List<Pair<Double, Double>> = emptyList(),
 ) {
     val levels = b.levels()
     val sleep = b.ranges("sleep_ranges")
@@ -254,6 +257,12 @@ fun BatteryChart(
                     Size(step * (r.last + 1 - r.first), 4.dp.toPx()),
                     CornerRadius(2.dp.toPx()),
                 )
+            }
+            // your energy check-ins (1–5 drawn on the same 0–100 scale)
+            for ((hour, value) in checkins) {
+                val c = Offset((hour / 24.0 * w).toFloat(), y((value - 1) * 25.0))
+                drawCircle(Palette.Bg, 5.5.dp.toPx(), c)
+                drawCircle(Palette.Text, 4.dp.toPx(), c, style = Stroke(width = 2.dp.toPx()))
             }
             // the latest level
             levels.indexOfLast { it != null }.takeIf { it >= 0 }?.let { i ->
@@ -391,7 +400,8 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
             Card {
                 val timeline = day.stress?.timeline.orEmpty()
                 val hasStress = timeline.any { it != null }
-                BatteryChart(b, height = 150.dp, hours = !hasStress, activity = true)
+                val marks = checkins(view, day.ymd)
+                BatteryChart(b, height = 150.dp, hours = !hasStress, activity = true, checkins = marks)
                 if (hasStress) {
                     Spacer(Modifier.height(8.dp))
                     StressStrip(timeline)
@@ -402,8 +412,13 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
                     LegendDot(Palette.Activity, "Activity")
                     if (timeline.any { it != null }) LegendDot(Palette.Stressed, "Stress")
                     if (b.ranges("off_ranges").isNotEmpty()) LegendDot(Palette.TextFaint.copy(alpha = 0.4f), "No readings")
+                    if (marks.isNotEmpty()) LegendDot(Palette.Text, "Check-ins")
                 }
             }
+        }
+        if (day.isToday) item {
+            Spacer(Modifier.height(12.dp))
+            EnergyCheckIn(view)
         }
         if (hasLevels(b)) item {
             Spacer(Modifier.height(12.dp))
@@ -450,8 +465,10 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
                         Note("Stress drains it: about 10 an hour when stressed, 3 when engaged; restored moments give a little back.")
                         Note("Activity drains it: about 7 an hour at a brisk walk, 20 at a run. Being awake costs a little too.")
                         Note("It carries over from one day to the next, and only moves on readings from your ring. While it's off there's no level; a short break (under 3 hours) costs what being awake would, and after a longer one it starts again from the next night you wear it.")
+                        Note("A night with many breathing disturbances, a raised temperature or faster breathing than usual charges less.")
+                        Note(tuningNote(view))
                         Spacer(Modifier.height(6.dp))
-                        Note("Garmin's formula isn't public, so this is the app's own. Oura has no body battery to check it against: read it as a guide, not a measurement.")
+                        Note("Garmin's formula isn't public, so this is the app's own. Oura has no body battery to check it against, so your check-ins are the real test.")
                         if (Repository.prefs.cloud) {
                             Note("Oura shares only each day's stressed and restored minutes, so the moments are placed from your heart rate while you're still.")
                         }
@@ -533,4 +550,74 @@ private fun WeekRanges(days: List<DayView>, selected: String, onPick: (String) -
         }
     }
     Note("Each bar runs from the day's low to its high; the dot is where you woke up.")
+}
+
+private val ENERGY_WORDS = listOf("Exhausted", "Tired", "OK", "Good", "Great")
+
+/** Your check-ins on a day: (local hour, rating 1–5). */
+private fun checkins(view: AppView?, ymd: String): List<Pair<Double, Double>> {
+    val a = view?.j?.optJSONObject("energy")?.optJSONArray("checkins") ?: return emptyList()
+    return (0 until a.length()).mapNotNull { i ->
+        a.optJSONObject(i)?.takeIf { it.optString("ymd") == ymd }?.let { it.optDouble("hour") to it.optDouble("value") }
+    }
+}
+
+/** Where the fitting to your check-ins stands, in a sentence. */
+private fun tuningNote(view: AppView?): String {
+    val e = view?.j?.optJSONObject("energy")
+    val all = e?.optJSONArray("checkins")?.length() ?: 0
+    val need = e?.optInt("min_checkins", 14) ?: 14
+    val days = e?.optInt("min_days", 7) ?: 7
+    val t = e?.optJSONObject("tuning")
+    val n = t?.optInt("n", 0) ?: 0
+    val r = t?.num("r")
+    val r0 = t?.num("default_r")
+    return when {
+        t != null && t.bool("used") ->
+            "Tuned to your $n energy check-ins: its level now follows them at r = ${"%.2f".format(r)}, against ${"%.2f".format(r0)} for the built-in settings."
+        t != null && t.num("mae") != null ->
+            "Your $n energy check-ins fit the built-in settings best${r0?.let { " (r = ${"%.2f".format(it)})" } ?: ""}, so it's unchanged."
+        else -> "Log how your energy feels a couple of times a day: after $need check-ins over $days days it tunes itself to you ($all so far)."
+    }
+}
+
+/** One tap to say how your energy feels right now (1–5), and today's check-ins. */
+@Composable
+fun EnergyCheckIn(view: AppView?) {
+    val scope = rememberCoroutineScope()
+    val e = view?.j?.optJSONObject("energy")
+    val today = view?.days?.firstOrNull { it.isToday }?.ymd
+    val list = e?.optJSONArray("checkins")
+    val mine = (0 until (list?.length() ?: 0)).mapNotNull { i -> list?.optJSONObject(i)?.takeIf { it.optString("ymd") == today } }
+    Card {
+        Text("How's your energy right now?", style = MaterialTheme.typography.titleSmall)
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (v in 1..5) {
+                val c = energyColor((v - 1) * 25.0)
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.copy(alpha = 0.16f))
+                        .clickable { scope.launch { Actions.addMeasure("energy", v.toDouble()) } }
+                        .padding(vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text("$v", style = MaterialTheme.typography.titleMedium, color = c)
+                    Text(ENERGY_WORDS[v - 1], style = MaterialTheme.typography.labelSmall, color = Palette.TextDim, maxLines = 1)
+                }
+            }
+        }
+        if (mine.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Note(
+                "Today: " + mine.joinToString(" · ") { c ->
+                    Fmt.clock(c.optDouble("unix")) + " " + ENERGY_WORDS[(c.optDouble("value").toInt() - 1).coerceIn(0, 4)]
+                },
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Note(tuningNote(view))
+    }
 }

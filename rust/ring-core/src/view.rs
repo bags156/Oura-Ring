@@ -1199,6 +1199,8 @@ pub(crate) fn imported_day_ctx(d: &Day, prev: Option<&Day>, night: Option<(crate
                     c.calibrated = false;
                     c.to_json()
                 })
+                // only what Oura reports (its API has no nighttime-breathing contributor)
+                .filter(|c| !(c["key"] == "nighttime_breathing" && c["score"].is_null()))
                 .collect(),
         )
     };
@@ -1531,6 +1533,19 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
         .collect();
     let bdi_scale = crate::breathing::anchor(&app_raw, &oura_bdi);
     let bdi_of = |d: i64| breath_nights.get(&d).and_then(|b| b.raw()).map(|r| r * bdi_scale.unwrap_or(1.0));
+    // blood oxygen: the ring's red/infrared ratio is turned into a percentage with a
+    // generic calibration, so line your nightly average up with your Oura history's
+    // (median difference over your first 14 nights here; needs 3 of them and 7 Oura
+    // nights) — the same idea as the heart-rate and HRV bridge
+    let spo2_shift = {
+        let own: Vec<f64> = main_by_day.values().take(14).filter_map(|&i| nights[i].spo2).collect();
+        let oura: Vec<f64> = imported.iter().rev().take(30).filter_map(|d| d.oura.get("spo2").copied()).collect();
+        match (median(&own), median(&oura)) {
+            (Some(a), Some(o)) if own.len() >= 3 && oura.len() >= 7 => Some((o - a).clamp(-6.0, 6.0)),
+            _ => None,
+        }
+    };
+    let spo2_of = |v: Option<f64>| v.map(|x| ((x + spo2_shift.unwrap_or(0.0)).min(100.0) * 10.0).round() / 10.0);
 
     // cardiovascular age from overnight pulse-shape bursts (needs the ring's cva_ppg
     // feature), lined up with your Oura history's cardiovascular age when there is one
@@ -1820,6 +1835,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
                     "after your heart rate stabilised".into(),
                 ),
                 "activity_balance" => (g("act_bal_ratio"), "ratio", "2 weeks vs 2 months".into()),
+                "nighttime_breathing" => (g("bdi"), "per_h", "breathing disturbances".into()),
                 _ => (
                     g("regularity_h").map(|h| h * 60.0),
                     "min",
@@ -1965,7 +1981,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
                 "avg_hr": n.avg_hr.map(f64::round),
                 "hrv": n.hrv,
                 "breath": n.breath,
-                "spo2": n.spo2,
+                "spo2": spo2_of(n.spo2),
                 "breathing_disturbance": bdi_of(day).map(round1),
                 "breathing": breath_nights.get(&day).map(|b| json!({
                     "surges_per_h": b.surges_per_h.map(round1),
@@ -2120,7 +2136,7 @@ fn build_view_inner(db: &Path, journal_path: &str, opts: &ViewOptions) -> Result
             push("rhr", &ymd, n.lowest_hr);
             push("hrv", &ymd, n.hrv);
             push("temp_dev", &ymd, n.temp_dev);
-            push("spo2", &ymd, n.spo2);
+            push("spo2", &ymd, spo2_of(n.spo2));
             push("breath", &ymd, n.breath);
             push("bdi", &ymd, bdi_of(day));
             push("vascular_age", &ymd, cva_of(day));

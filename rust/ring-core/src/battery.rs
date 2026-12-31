@@ -1,6 +1,8 @@
 //! Body battery: a 0–100 energy gauge that charges while you sleep (faster when the
-//! night is calm: low heart rate, high HRV, deep sleep) and while you're restored
-//! during the day, and drains with activity, stress and simply being awake.
+//! night is calm: low heart rate, high HRV, deep sleep; less after a night with many
+//! breathing disturbances, a raised temperature or fast breathing) and while you're
+//! restored during the day, and drains with activity, stress and simply being awake.
+//! Its settings can be refitted to your own energy check-ins ([`tune`]).
 //!
 //! Garmin made the idea popular (built on Firstbeat's HRV analysis); its formula
 //! isn't public, so this one is the app's own. It runs as a pass over the finished
@@ -16,25 +18,65 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Overnight charge rate per 5 minutes of average-quality sleep, applied to the room
-/// left below 100: 7½ hours takes you from 30 to about 85, a short restless night
-/// from 30 to about 55.
-const SLEEP_RATE_5MIN: f64 = 0.0171;
-/// Drain per awake quarter-hour with no stress reading (moving, or nothing measured):
-/// 2.4 an hour.
-const AWAKE_DRAIN: f64 = 0.6;
-/// Per awake quarter-hour with a stress reading: stressed costs 10 an hour, engaged 3.2,
-/// relaxed 1.2, and restored gives back up to 3.2 (less as the gauge fills). A desk day
-/// with Oura's typical 1½ stressed hours ends around 30–40 from a good morning.
+/// The gauge's settings. `Params::default()` is the built-in model; [`tune`] fits a
+/// few of them to your own energy check-ins.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Params {
+    /// Overnight charge per 5 minutes of typical sleep: a fixed part, so every hour of
+    /// sleep counts (it tapers over the last 10 points)…
+    pub sleep_lin: f64,
+    /// …plus a part in proportion to the room left below 100, so a deeper hole refills
+    /// faster (the sleep-debt term of the SAFTE fatigue model).
+    pub sleep_rate: f64,
+    /// Per awake quarter-hour with no stress reading (moving, or nothing measured).
+    pub awake_drain: f64,
+    /// Scales the stress drains and the restored charge below.
+    pub stress: f64,
+    /// Per MET-minute above 2.5 (light movement is part of the awake drain).
+    pub activity: f64,
+    /// How much a night's charge drops per breathing disturbance an hour above 5…
+    pub breathing: f64,
+    /// …per °C of body temperature above +0.1 from your usual…
+    pub temp: f64,
+    /// …and per breath a minute above your usual + 0.5.
+    pub breath_rate: f64,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            sleep_lin: SLEEP_LIN,
+            sleep_rate: SLEEP_RATE,
+            awake_drain: 0.6,
+            stress: 1.0,
+            activity: 0.08,
+            breathing: BREATHING,
+            temp: TEMP,
+            breath_rate: BREATH_RATE,
+        }
+    }
+}
+
+/// Checked on 22 days of Oura data (docs/ACCURACY.md). The built-in charge is all
+/// "room left" (7½ hours of typical sleep takes you from 30 to about 85): a fixed part
+/// that makes each hour count more matched Oura worse there, so it starts at 0 and
+/// your check-ins decide. A night with 15 breathing disturbances an hour charges 12 %
+/// less, +0.5 °C 16 % less, 2 breaths a minute faster than usual 12 % less.
+const SLEEP_LIN: f64 = 0.0;
+const SLEEP_RATE: f64 = 0.0171;
+const BREATHING: f64 = 0.012;
+const TEMP: f64 = 0.4;
+const BREATH_RATE: f64 = 0.08;
+/// Per awake quarter-hour with a stress reading, at `stress` = 1: stressed costs 10 an
+/// hour, engaged 3.2, relaxed 1.2, and restored gives back up to 3.2 (less as the gauge
+/// fills). A desk day with Oura's typical 1½ stressed hours ends around 30–40.
 const STRESSED_DRAIN: f64 = 2.5;
 const ENGAGED_DRAIN: f64 = 0.8;
 const RELAXED_DRAIN: f64 = 0.3;
 const RESTORED_CHARGE: f64 = 0.8;
-/// Drain per MET above 2.5 (light movement is part of the awake drain), per minute:
-/// an hour at MET 4 is about −7, at MET 7 about −22.
-const ACTIVITY_DRAIN: f64 = 0.08;
 /// Where the gauge starts at bedtime when there's no earlier level (first night, or
 /// after a gap): a typical evening. After 7½ hours of sleep it makes little difference:
 /// starting at 20 or 50 wakes you about 6 points apart.
@@ -136,6 +178,11 @@ fn sleep_quality(
 
 /// Add `body_battery` to each day (any order) and return the level now, if known.
 pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
+    attach_with(days, tz, now, &Params::default())
+}
+
+/// [`attach`] with your own settings.
+pub fn attach_with(days: &mut [Value], tz: f64, now: f64, p: &Params) -> Option<Value> {
     let mut order: Vec<(i64, usize)> = days
         .iter()
         .enumerate()
@@ -144,32 +191,43 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
     order.sort();
     let (&(first, _), &(last, _)) = (order.first()?, order.last()?);
 
-    // your usual sleeping heart rate and HRV
-    let hr_base = median(
-        days.iter()
-            .filter_map(|d| {
-                d["sleep"]["avg_hr"]
-                    .as_f64()
-                    .or_else(|| d["sleep"]["lowest_hr"].as_f64().map(|l| l + 6.0))
-            })
-            .collect(),
-    )
-    .unwrap_or(60.0);
-    let hrv_base = median(
-        days.iter()
-            .filter_map(|d| d["sleep"]["hrv"].as_f64())
-            .filter(|v| *v > 0.0)
-            .collect(),
-    )
-    .unwrap_or(0.0);
+    // your usual sleeping heart rate, HRV and breathing rate: the 28 nights before each
+    // night (all nights while there are fewer than 3 before it)
+    let series = |f: &dyn Fn(&Value) -> Option<f64>| -> Vec<Option<f64>> {
+        order.iter().map(|&(_, i)| f(&days[i]["sleep"]).filter(|v| v.is_finite() && *v > 0.0)).collect()
+    };
+    let hr_n = series(&|s| s["avg_hr"].as_f64().or_else(|| s["lowest_hr"].as_f64().map(|l| l + 6.0)));
+    let hrv_n = series(&|s| s["hrv"].as_f64());
+    let rr_n = series(&|s| s["breath"].as_f64());
+    let usual = |v: &[Option<f64>], k: usize| -> Option<f64> {
+        let before: Vec<f64> = v[k.saturating_sub(28)..k].iter().flatten().copied().collect();
+        if before.len() >= 3 {
+            median(before)
+        } else {
+            median(v.iter().flatten().copied().collect())
+        }
+    };
 
     let off = tz * 3600.0;
     let qn = |t: f64| ((t + off) / 900.0).floor() as i64;
     let mut quarters: BTreeMap<i64, Quarter> = BTreeMap::new();
     // which day each sleep quarter belongs to (a night belongs to the day you wake)
     let mut sleep_day: BTreeMap<i64, i64> = BTreeMap::new();
-    for &(day, i) in &order {
+    for (k_day, &(day, i)) in order.iter().enumerate() {
         let d = &days[i];
+        let hr_base = usual(&hr_n, k_day).unwrap_or(60.0);
+        let hrv_base = usual(&hrv_n, k_day).unwrap_or(0.0);
+        // the main night's charge drops with breathing disturbances, a raised temperature
+        // and faster breathing than usual (illness, alcohol, a rough night)
+        let night_factor = {
+            let s = &d["sleep"];
+            let bdi = s["breathing_disturbance"].as_f64().unwrap_or(0.0);
+            let temp = s["temp_dev"].as_f64().unwrap_or(0.0);
+            let rr = s["breath"].as_f64().zip(usual(&rr_n, k_day)).map(|(r, u)| r - u).unwrap_or(0.0);
+            (1.0 - p.breathing * (bdi - 5.0).max(0.0)).clamp(0.7, 1.0)
+                * (1.0 - p.temp * (temp - 0.1).max(0.0)).clamp(0.6, 1.0)
+                * (1.0 - p.breath_rate * (rr - 0.5).max(0.0)).clamp(0.75, 1.0)
+        };
         if let Some(m) = d["activity"]["met_15min"].as_array() {
             for (k, v) in m.iter().enumerate().take(96) {
                 if let Some(x) = v.as_f64() {
@@ -199,13 +257,14 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
                 periods.push((a, b, nap));
             }
         }
-        for (start, end, p) in periods {
+        for (n, (start, end, sp)) in periods.into_iter().enumerate() {
             if !(end > start && end - start < 16.0 * 3600.0) {
                 continue;
             }
-            let hr = points(&p["hr"]);
-            let hrv = points(&p["hrv_series"]);
-            let stages = p["stages_5min"].as_array();
+            let factor = if n == 0 && s["start_unix"].as_f64() == Some(start) { night_factor } else { 1.0 };
+            let hr = points(&sp["hr"]);
+            let hrv = points(&sp["hrv_series"]);
+            let stages = sp["stages_5min"].as_array();
             let mut t = start;
             let mut k = 0usize;
             while t < end {
@@ -220,7 +279,7 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
                 sleep_day.insert(qn(t), day);
                 let e = quarters.entry(qn(t)).or_default();
                 e.asleep = (e.asleep + 1.0).min(3.0);
-                e.quality += q;
+                e.quality += q * factor;
                 t += 300.0;
                 k += 1;
             }
@@ -269,7 +328,7 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
         let mut lv = match level {
             Some(l) => {
                 // a short gap just ended: the time without readings costs the awake rate
-                let cost = (gap as f64 * AWAKE_DRAIN).min(l);
+                let cost = (gap as f64 * p.awake_drain).min(l);
                 slot.1.awake += cost;
                 l - cost
             }
@@ -293,7 +352,9 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
         prev_asleep = asleep > 0.0;
         if asleep > 0.0 {
             let mean_q = x.quality / x.asleep.max(1.0);
-            let gain = (100.0 - lv) * (1.0 - (-SLEEP_RATE_5MIN * 3.0 * asleep * mean_q).exp());
+            let epochs = 3.0 * asleep * mean_q;
+            let room = 100.0 - lv;
+            let gain = (epochs * (p.sleep_lin * (room / 10.0).clamp(0.0, 1.0) + p.sleep_rate * room)).min(room);
             lv += gain;
             slot.1.sleep += gain;
         }
@@ -301,18 +362,18 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
         if awake > 0.0 {
             let act = x
                 .met
-                .map(|m| ACTIVITY_DRAIN * (m - 2.5).max(0.0) * 15.0 * awake)
+                .map(|m| p.activity * (m - 2.5).max(0.0) * 15.0 * awake)
                 .unwrap_or(0.0);
             let (base, stress, rest) = match x.stress {
-                Some("stressed") => (0.0, STRESSED_DRAIN * awake, 0.0),
-                Some("engaged") => (0.0, ENGAGED_DRAIN * awake, 0.0),
-                Some("relaxed") => (RELAXED_DRAIN * awake, 0.0, 0.0),
+                Some("stressed") => (0.0, p.stress * STRESSED_DRAIN * awake, 0.0),
+                Some("engaged") => (0.0, p.stress * ENGAGED_DRAIN * awake, 0.0),
+                Some("relaxed") => (p.stress * RELAXED_DRAIN * awake, 0.0, 0.0),
                 Some("restored") => (
                     0.0,
                     0.0,
-                    RESTORED_CHARGE * awake * ((100.0 - lv) / 60.0).min(1.0),
+                    p.stress * RESTORED_CHARGE * awake * ((100.0 - lv) / 60.0).min(1.0),
                 ),
-                _ => (AWAKE_DRAIN * awake, 0.0, 0.0),
+                _ => (p.awake_drain * awake, 0.0, 0.0),
             };
             let before = lv;
             lv = (lv - base - act - stress + rest).clamp(0.0, 100.0);
@@ -414,6 +475,155 @@ pub fn attach(days: &mut [Value], tz: f64, now: f64) -> Option<Value> {
         "reason": if !fresh { "no_readings" } else if lv.is_none() { "needs_night" } else { "ok" },
         "settling": restarts.get(&now_q.div_euclid(96)) == Some(&true),
     }))
+}
+
+/// How the gauge was fitted to your energy check-ins (1–5).
+#[derive(Clone, Debug, Serialize)]
+pub struct Tuning {
+    pub params: Params,
+    /// check-ins that had a level to compare with, and on how many days
+    pub n: usize,
+    pub days: usize,
+    /// correlation of the level at each check-in with your rating, tuned and built-in
+    pub r: Option<f64>,
+    pub default_r: Option<f64>,
+    /// held-out error in rating points (each day predicted from the other days)
+    pub mae: Option<f64>,
+    pub default_mae: Option<f64>,
+    pub used: bool,
+}
+
+/// Check-ins needed before tuning, and the days they must span.
+pub const TUNE_MIN_CHECKINS: usize = 14;
+pub const TUNE_MIN_DAYS: usize = 7;
+
+/// The settings tried: how much each hour of sleep counts, the plain awake drain, and
+/// how hard stress and activity hit.
+fn candidates() -> Vec<Params> {
+    let d = Params::default();
+    let mut out = vec![d];
+    for (lin, rate) in [(0.0, 0.0171), (0.1, 0.013), (0.2, 0.0095)] {
+        for awake in [0.4, 0.6, 0.9] {
+            for stress in [0.5, 1.0, 1.6] {
+                for activity in [0.05, 0.08, 0.12] {
+                    let p = Params { sleep_lin: lin, sleep_rate: rate, awake_drain: awake, stress, activity, ..d };
+                    if p != d {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The level at `t` from days that already carry `body_battery` (the quarter-hour it
+/// falls in, or up to half an hour before).
+fn level_at(days: &[Value], index: &BTreeMap<i64, usize>, tz: f64, t: f64) -> Option<f64> {
+    let local = t + tz * 3600.0;
+    let day = (local / 86_400.0).floor() as i64;
+    let q = ((local - day as f64 * 86_400.0) / 900.0).floor() as usize;
+    let levels = days[*index.get(&day)?]["body_battery"]["levels"].as_array()?;
+    (q.saturating_sub(2)..=q.min(95)).rev().find_map(|k| levels.get(k)?.as_f64())
+}
+
+fn fit_line(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
+    let n = x.len() as f64;
+    if n < 3.0 {
+        return None;
+    }
+    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
+    let sxx: f64 = x.iter().map(|v| (v - mx).powi(2)).sum();
+    let sxy: f64 = x.iter().zip(y).map(|(a, b)| (a - mx) * (b - my)).sum();
+    let b = if sxx > 1e-9 { sxy / sxx } else { 0.0 };
+    Some((my - b * mx, b))
+}
+
+fn corr(x: &[f64], y: &[f64]) -> Option<f64> {
+    let n = x.len() as f64;
+    if n < 3.0 {
+        return None;
+    }
+    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
+    let sxx: f64 = x.iter().map(|v| (v - mx).powi(2)).sum();
+    let syy: f64 = y.iter().map(|v| (v - my).powi(2)).sum();
+    let sxy: f64 = x.iter().zip(y).map(|(a, b)| (a - mx) * (b - my)).sum();
+    (sxx > 1e-9 && syy > 1e-9).then(|| sxy / (sxx * syy).sqrt())
+}
+
+/// Fit the gauge to your energy check-ins (`(unix, rating 1–5)`): each candidate setting
+/// runs over your days, and the one whose level best predicts your ratings wins — used
+/// only if, predicting each day from the other days, it beats the built-in setting by
+/// 5 %. `days` are left without `body_battery` changes (a copy is used).
+pub fn tune(days: &[Value], tz: f64, now: f64, checkins: &[(f64, f64)]) -> Tuning {
+    let base = Tuning {
+        params: Params::default(),
+        n: 0,
+        days: 0,
+        r: None,
+        default_r: None,
+        mae: None,
+        default_mae: None,
+        used: false,
+    };
+    let index: BTreeMap<i64, usize> =
+        days.iter().enumerate().filter_map(|(i, d)| Some((day_of_ymd(d["ymd"].as_str()?)?, i))).collect();
+    let cands = candidates();
+    // levels at each check-in, per candidate
+    let mut rows: Vec<Vec<Option<f64>>> = Vec::with_capacity(cands.len());
+    for p in &cands {
+        let mut copy = days.to_vec();
+        attach_with(&mut copy, tz, now, p);
+        rows.push(checkins.iter().map(|&(t, _)| level_at(&copy, &index, tz, t)).collect());
+    }
+    // the check-ins every candidate can score (a level under the built-in setting)
+    let keep: Vec<usize> = (0..checkins.len()).filter(|&k| rows.iter().all(|r| r[k].is_some())).collect();
+    let day_of = |k: usize| ((checkins[k].0 + tz * 3600.0) / 86_400.0).floor() as i64;
+    let mut day_list: Vec<i64> = keep.iter().map(|&k| day_of(k)).collect();
+    day_list.sort();
+    day_list.dedup();
+    let mut t = Tuning { n: keep.len(), days: day_list.len(), ..base };
+    if keep.len() < TUNE_MIN_CHECKINS || day_list.len() < TUNE_MIN_DAYS {
+        let x: Vec<f64> = keep.iter().filter_map(|&k| rows[0][k]).collect();
+        let y: Vec<f64> = keep.iter().map(|&k| checkins[k].1).collect();
+        t.default_r = corr(&x, &y);
+        return t;
+    }
+    let xy = |c: usize, ks: &[usize]| -> (Vec<f64>, Vec<f64>) {
+        (ks.iter().map(|&k| rows[c][k].unwrap_or(0.0)).collect(), ks.iter().map(|&k| checkins[k].1).collect())
+    };
+    let sse = |c: usize, ks: &[usize]| -> f64 {
+        let (x, y) = xy(c, ks);
+        match fit_line(&x, &y) {
+            Some((a, b)) => x.iter().zip(&y).map(|(xi, yi)| (a + b * xi - yi).powi(2)).sum(),
+            None => f64::MAX,
+        }
+    };
+    // leave one day out: pick the best candidate on the other days, predict the day
+    let (mut err_t, mut err_d) = (0.0, 0.0);
+    for &d in &day_list {
+        let (test, train): (Vec<usize>, Vec<usize>) = keep.iter().partition(|&&k| day_of(k) == d);
+        let best = (0..cands.len()).min_by(|&a, &b| sse(a, &train).total_cmp(&sse(b, &train))).unwrap_or(0);
+        for (c, err) in [(best, &mut err_t), (0, &mut err_d)] {
+            let (x, y) = xy(c, &train);
+            let (a, b) = fit_line(&x, &y).unwrap_or((y.iter().sum::<f64>() / y.len().max(1) as f64, 0.0));
+            let (xt, yt) = xy(c, &test);
+            *err += xt.iter().zip(&yt).map(|(xi, yi)| (a + b * xi - yi).abs()).sum::<f64>();
+        }
+    }
+    let n = keep.len() as f64;
+    let best = (0..cands.len()).min_by(|&a, &b| sse(a, &keep).total_cmp(&sse(b, &keep))).unwrap_or(0);
+    let (xb, y) = xy(best, &keep);
+    let (xd, _) = xy(0, &keep);
+    t.r = corr(&xb, &y);
+    t.default_r = corr(&xd, &y);
+    t.mae = Some(err_t / n);
+    t.default_mae = Some(err_d / n);
+    t.used = best != 0 && err_t < err_d * 0.95;
+    if t.used {
+        t.params = cands[best];
+    }
+    t
 }
 
 #[cfg(test)]
@@ -647,5 +857,68 @@ mod tests {
             b["levels"][68].is_null(),
             "not run forward past the last reading"
         );
+    }
+
+    /// Days with different amounts of stress and sleep, and check-ins that follow the
+    /// gauge only when stress hits harder than the built-in setting.
+    fn varied_days(d0: i64, n: i64) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let mut d = day(d0 + i, 58.0 + (i % 3) as f64 * 3.0, 40.0 - (i % 4) as f64 * 4.0, 1.6, ((i * 5) % 17) as usize);
+                if i % 3 == 0 {
+                    // a short night
+                    let s = d["sleep"]["start_unix"].as_f64().unwrap();
+                    d["sleep"]["start_unix"] = json!(s + 2.5 * 3600.0);
+                }
+                d
+            })
+            .collect()
+    }
+
+    #[test]
+    fn check_ins_tune_the_gauge_once_there_are_enough() {
+        let d0 = 20_000;
+        let days = varied_days(d0, 16);
+        let now = ((d0 + 16) * 86_400) as f64 - 60.0;
+        // ratings from a gauge where stress costs 60 % more and being awake 50 % more
+        let truth = Params { stress: 1.6, awake_drain: 0.9, ..Params::default() };
+        let mut t_days = days.clone();
+        attach_with(&mut t_days, 0.0, now, &truth);
+        let index: BTreeMap<i64, usize> = t_days.iter().enumerate().map(|(i, d)| (day_of_ymd(d["ymd"].as_str().unwrap()).unwrap(), i)).collect();
+        let mut checkins = vec![];
+        for i in 1..16 {
+            for h in [9.0, 17.5] {
+                let t = ((d0 + i) * 86_400) as f64 + h * 3600.0;
+                let l = level_at(&t_days, &index, 0.0, t).unwrap();
+                checkins.push((t, 1.0 + l / 25.0));
+            }
+        }
+        let few = tune(&days, 0.0, now, &checkins[..10]);
+        assert!(!few.used && few.n == 10, "not enough check-ins yet: {few:?}");
+        let t = tune(&days, 0.0, now, &checkins);
+        assert_eq!(t.n, 30);
+        assert!(t.used, "{t:?}");
+        assert!(t.params.stress > 1.0 && t.params.awake_drain > 0.6, "{t:?}");
+        assert!(t.r.unwrap() > t.default_r.unwrap() && t.mae.unwrap() < t.default_mae.unwrap(), "{t:?}");
+        // and ratings that follow the built-in gauge leave it alone
+        let mut d_days = days.clone();
+        attach(&mut d_days, 0.0, now);
+        let same: Vec<(f64, f64)> = checkins.iter().map(|&(t, _)| (t, 1.0 + level_at(&d_days, &index, 0.0, t).unwrap() / 25.0)).collect();
+        let t = tune(&days, 0.0, now, &same);
+        assert!(!t.used, "{t:?}");
+    }
+
+    #[test]
+    fn a_rough_night_charges_less() {
+        let d0 = 20_000;
+        let mut calm: Vec<Value> = (0..4).map(|i| day(d0 + i, 60.0, 40.0, 1.6, 4)).collect();
+        let mut rough = calm.clone();
+        rough[3]["sleep"]["breathing_disturbance"] = json!(20.0);
+        rough[3]["sleep"]["temp_dev"] = json!(0.6);
+        let now = ((d0 + 3) * 86_400) as f64 + 9.0 * 3600.0;
+        attach(&mut calm, 0.0, now);
+        attach(&mut rough, 0.0, now);
+        let (a, b) = (calm[3]["body_battery"]["night_charge"].as_f64().unwrap(), rough[3]["body_battery"]["night_charge"].as_f64().unwrap());
+        assert!(b < a * 0.85, "breathing disturbances and a raised temperature: {b} vs {a}");
     }
 }
