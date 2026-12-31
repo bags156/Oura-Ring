@@ -609,6 +609,7 @@ impl Builder {
                     day.oura.insert("spo2".into(), a);
                 }
                 if let Some(b) = bdi {
+                    day.bdi = Some(b);
                     day.oura.insert("bdi".into(), b);
                 }
             }

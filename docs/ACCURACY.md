@@ -135,4 +135,28 @@ A 0–100 energy gauge in the spirit of Garmin's Body Battery, which is built on
 
 With the Oura app, Oura's API has only each day's stressed and restored minutes, so the moments are placed from your 5-minute heart rate while you're still: quarters are compared with your own awake heart rate over the previous two weeks, and each day the highest are labelled stressed and the lowest restored, as many as Oura reported.
 
-On one real account (21 days, Dec 2026), the level on waking tracked Oura's readiness (r = 0.79) and sleep score (r = 0.66), which is a consistency check, not a validation.
+- **Rough nights charge less**: each breathing disturbance an hour above 5 takes 1.2 % off the night's charge (at most 30 %), each °C of temperature above +0.1 from your usual 40 % (at most 40 %), and each breath a minute above your usual + 0.5 8 % (at most 25 %). Heart rate, HRV and breathing rate are compared with the 28 nights before each night (Polar's Nightly Recharge uses the same 28-day window).
+- **No readings, no level**: a quarter with no reading has no level, the level shown is the one at your last reading, a gap under 3 hours costs the awake rate, and a longer one restarts the gauge at the next recorded sleep.
+
+On one real account (21 days, Dec 2026), the level on waking tracked Oura's readiness at r = 0.88 and sleep score at r = 0.78 (r = 0.79 and 0.66 in v0.1.23), which is a consistency check, not a validation: Oura's readiness itself counts breathing and temperature since its December 2026 update, and Garmin's own Body Battery correlated −0.08 with how tired 800 students said they were (Siepe et al., 2025).
+
+### Energy check-ins
+
+The only real test is how you feel, so the Today screen asks "How's your energy right now?" (1–5). After 14 check-ins over 7 days the gauge is refitted to them: 81 settings (how much each hour of sleep counts, the awake drain, and how hard stress and activity hit) each run over your days, and the one whose level best predicts your ratings is used only if, predicting each day from the other days, it beats the built-in setting by 5 %. The detail screen shows your check-ins on the chart and how well the level follows them.
+
+A charge where each hour of sleep counts more (SAFTE-style, after the military's sleep-reservoir fatigue model) matched Oura's scores worse on the same 21 days (mean gap 5.7–6.2 vs 5.5), so it starts off and is one of the settings your check-ins can choose.
+
+## Review, Dec 31 2026 (22 days of one account)
+
+Each morning predicted with tuning fitted only on the days before it (14 mornings):
+
+| | Mean gap | Within 5 |
+|---|---|---|
+| Readiness | 3.6 (was 3.8) | 86 % (was 71 %) |
+| Sleep score | 1.6 | 100 % |
+| Activity score | 2.6 | 92 % |
+| Steps | 9.5 % median | — |
+
+- **Readiness** gained a "Nighttime breathing" contributor (breathing disturbances an hour, from Oura in account mode and the app's own index on Oura's scale in direct mode). Oura added it, respiratory rate, time awake and fragmentation to readiness in December 2026 and dropped the activity contributors, but its API still reports the old contributors. On these 22 days the morning gap tracked breathing disturbances (the four worst-breathing nights were all over-predicted), and adding the contributor took the walk-forward from 3.8 to 3.6. Respiratory rate made it worse (4.3), so it's left out. Imported Oura days list only what Oura reports.
+- **Blood oxygen** in direct mode is lined up with your Oura history (median difference over your first 14 nights, within ±6 points), because the ring's red/infrared ratio uses a generic calibration.
+- **Sleep stages** stay at about 68 % epoch agreement, and the sleep score from the app's own stages about 4 points from Oura's. A correction that shifts the decoder's class priors so stage minutes add up to Oura's fixed the average minutes (deep +5, light −6, REM +3, awake −1 vs +13, −26, +1, +11) but made the per-night score worse (4.5 vs 4.0), so it isn't used.

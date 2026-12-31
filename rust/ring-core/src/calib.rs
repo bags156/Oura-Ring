@@ -98,6 +98,9 @@ pub struct Day {
     pub temp_dev: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breath: Option<f64>,
+    /// Breathing disturbances an hour (Oura's index, or the app's own on Oura's scale).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bdi: Option<f64>,
     /// Hours from heart-rate stabilisation to waking, per [`RECOVERY_TOLS`].
     #[serde(default)]
     pub recovery_h: [Option<f64>; 4],
@@ -420,6 +423,8 @@ pub fn engineer(days: &[Day], need_h: f64) -> Vec<Feats> {
             }
         }
         put("temp_dev", d.temp_dev);
+        // nighttime breathing (Oura's readiness counts it since its December 2026 update)
+        put("bdi", d.bdi.or_else(|| d.oura.get("bdi").copied()));
         if d.total_sleep_min.is_some() {
             let recent: Vec<(i64, f64)> = (0..14)
                 .filter_map(|k| {
@@ -670,6 +675,17 @@ pub const SPECS: &[Spec] = &[
         weight: 8.0,
         cands: &[(&["regularity_h"], Kind::Mono)],
     },
+    // added to Oura's readiness in December 2026 (with respiratory rate, which made
+    // the walk-forward worse on 22 days, so it's left out). Oura's API doesn't report
+    // it as a contributor, so the curve stays built-in and only its weight is tuned.
+    Spec {
+        score: "readiness",
+        key: "nighttime_breathing",
+        label: "Nighttime breathing",
+        weight: 4.0,
+        cands: &[(&["bdi"], Kind::Mono)],
+    },
+
     // Activity
     Spec {
         score: "activity",
@@ -944,6 +960,10 @@ pub fn default_sub(score: &str, key: &str, f: &Feats) -> Option<f64> {
                 (1.5, 85.0),
                 (2.0, 60.0),
             ],
+        ),
+        ("readiness", "nighttime_breathing") => pw(
+            g("bdi")?,
+            &[(0.0, 100.0), (4.0, 95.0), (8.0, 75.0), (12.0, 55.0), (16.0, 40.0), (20.0, 25.0), (30.0, 10.0)],
         ),
         ("readiness", "sleep_regularity") => pw(
             g("regularity_h")?,

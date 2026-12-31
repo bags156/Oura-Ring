@@ -103,7 +103,68 @@ fn with_health(mut v: Value, measures_path: &str, tz: f64, now: f64) -> Value {
     }
     let glucose = journal::measures(measures_path, "glucose", now as i64 - 15 * 86_400);
     v["glucose"] = labs::glucose(&glucose, &meals, tz, now);
+    with_energy(&mut v, measures_path, tz, now);
     v
+}
+
+/// The last body battery fitted to your check-ins, keyed by what it was fitted on, so
+/// a refresh doesn't refit unless something changed.
+static TUNED: std::sync::Mutex<Option<(String, battery::Tuning)>> = std::sync::Mutex::new(None);
+
+/// Energy check-ins (1–5, kind `energy`): listed for the body battery screens, and once
+/// there are enough of them the gauge is refitted to them (`battery::tune`).
+fn with_energy(v: &mut Value, measures_path: &str, tz: f64, now: f64) {
+    let rows = journal::measures(measures_path, "energy", now as i64 - 90 * 86_400);
+    let checkins: Vec<(f64, f64)> = rows.iter().map(|m| (m.unix as f64, m.value)).collect();
+    let mut tuning = None;
+    let mut level = None;
+    if let Some(days) = v["days"].as_array_mut() {
+        if !checkins.is_empty() {
+            let key = format!(
+                "{}:{}:{}:{}:{}",
+                checkins.len(),
+                rows.last().map(|m| m.id).unwrap_or(0),
+                days.len(),
+                days.first().and_then(|d| d["ymd"].as_str()).unwrap_or(""),
+                ((now + tz * 3600.0) / 3600.0).floor()
+            );
+            let cached = TUNED.lock().ok().and_then(|c| c.as_ref().filter(|(k, _)| *k == key).map(|(_, t)| t.clone()));
+            let t = cached.unwrap_or_else(|| {
+                let t = battery::tune(days, tz, now, &checkins);
+                if let Ok(mut c) = TUNED.lock() {
+                    *c = Some((key, t.clone()));
+                }
+                t
+            });
+            if t.used {
+                level = Some(battery::attach_with(days, tz, now, &t.params));
+            }
+            tuning = Some(t);
+        }
+    }
+    if let Some(l) = level {
+        v["body_battery"] = l.unwrap_or(Value::Null);
+    }
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|m| {
+            let local = m.unix as f64 + tz * 3600.0;
+            let day = (local / 86_400.0).floor() as i64;
+            json!({
+                "id": m.id,
+                "unix": m.unix,
+                "value": m.value,
+                "ymd": synth::ymd(day),
+                "hour": (local - day as f64 * 86_400.0) / 3600.0,
+            })
+        })
+        .collect();
+    v["energy"] = json!({
+        "checkins": list,
+        "tuning": tuning,
+        "min_checkins": battery::TUNE_MIN_CHECKINS,
+        "min_days": battery::TUNE_MIN_DAYS,
+    });
 }
 
 /// Store glucose readings from Health Connect: `[[unix, mg_dl], …]`. Returns rows written.

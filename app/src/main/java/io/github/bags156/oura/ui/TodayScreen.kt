@@ -262,6 +262,10 @@ fun TodayScreen(nav: Nav, view: AppView?) {
 
         // body battery
         item { BodyBatteryCard(nav, day, view) }
+        if (day.isToday && battery(day) != null) item {
+            Spacer(Modifier.height(10.dp))
+            EnergyCheckIn(view)
+        }
 
         // heart rate
         item {

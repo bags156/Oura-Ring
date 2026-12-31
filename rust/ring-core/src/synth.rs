@@ -386,7 +386,7 @@ fn iso(naive: f64, tz_hours: f64) -> String {
     )
 }
 
-fn ymd(day: i64) -> String {
+pub(crate) fn ymd(day: i64) -> String {
     let (y, m, d) = oura_summary::civil(day);
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -395,11 +395,11 @@ fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-/// Generate `n_days` of history ending on `last_day` (days since epoch), in
-/// `tz_hours`, as an Oura export ZIP at `path`.
 /// Stretches the synthetic ring is off: (days before today, from hour, to hour), local.
 pub const RING_OFF: [(i64, f64, f64); 2] = [(1, 13.0, 14.0), (3, 17.5, 21.75)];
 
+/// Generate `n_days` of history ending on `last_day` (days since epoch), in
+/// `tz_hours`, as an Oura export ZIP at `path`.
 pub fn write_export(
     path: &str,
     n_days: u32,
