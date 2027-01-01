@@ -129,7 +129,7 @@ Oura's Cardio Capacity uses a walking test. The app's options:
 
 A 0–100 energy gauge in the spirit of Garmin's Body Battery, which is built on Firstbeat's HRV analysis and isn't public. This one is the app's own, and Oura has nothing to compare it with, so treat it as a guide, not a measurement. It works the same in both modes, quarter-hour by quarter-hour, carrying over from day to day:
 
-- **Sleep charges** toward 100, faster when each 5-minute stretch has a lower heart rate and higher HRV than your usual sleep, and in deep sleep; awake time in bed barely charges. 7½ average hours take you from 30 to about 85.
+- **Sleep charges** toward 100 with every hour asleep (deep a little more, REM a little less, awake in bed hardly at all); 7½ typical hours take you from 30 to about 85. How much a night counts comes from its first four hours, Polar-style: heart rate and HRV from 30 minutes after you fall asleep, against the same hours of the 28 nights before (6 bpm above usual → 82 %, HRV 20 % lower → 92 %, always within 60–125 %). Until v0.1.26 each 5 minutes was scored against the whole night's average heart rate, and because heart rate is always higher early in the night those hours counted for almost nothing: on one 7.4-hour night 88 % of the sleep counted as nothing.
 - **Daytime stress readings** (awake and still): stressed −10 an hour, engaged −3.2, relaxed −1.2, restored up to +3.2. With no reading (moving, or nothing measured), being awake costs 2.4 an hour.
 - **Activity** costs 0.08 per MET above 2.5 per minute: about −7 for an hour's brisk walk, −22 for an hour's run.
 
@@ -138,7 +138,7 @@ With the Oura app, Oura's API has only each day's stressed and restored minutes,
 - **Rough nights charge less**: each breathing disturbance an hour above 5 takes 1.2 % off the night's charge (at most 30 %), each °C of temperature above +0.1 from your usual 40 % (at most 40 %), and each breath a minute above your usual + 0.5 8 % (at most 25 %). Heart rate, HRV and breathing rate are compared with the 28 nights before each night (Polar's Nightly Recharge uses the same 28-day window).
 - **No readings, no level**: a quarter with no reading has no level, the level shown is the one at your last reading, a gap under 3 hours costs the awake rate, and a longer one restarts the gauge at the next recorded sleep.
 
-On one real account (21 days, Dec 2026), the level on waking tracked Oura's readiness at r = 0.88 and sleep score at r = 0.78 (r = 0.79 and 0.66 in v0.1.23), which is a consistency check, not a validation: Oura's readiness itself counts breathing and temperature since its December 2026 update, and Garmin's own Body Battery correlated −0.08 with how tired 800 students said they were (Siepe et al., 2025).
+On one real account (21 days, Dec 2026), the level on waking tracked Oura's readiness at r = 0.90 and sleep score at r = 0.87 (0.88 and 0.78 in v0.1.26, 0.79 and 0.66 in v0.1.23; mean leave-one-day-out gap 4.3 points, from 5.5), which is a consistency check, not a validation: Oura's readiness itself counts breathing and temperature since its December 2026 update, and Garmin's own Body Battery correlated −0.08 with how tired 800 students said they were (Siepe et al., 2025).
 
 ### Energy check-ins
 

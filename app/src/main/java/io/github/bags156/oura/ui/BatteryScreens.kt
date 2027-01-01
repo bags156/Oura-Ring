@@ -390,6 +390,7 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
                 }
             }
             Text(insight(b, day.isToday), style = MaterialTheme.typography.bodyLarge, color = Palette.Text)
+            nightNote(b)?.let { Note(it) }
             when {
                 b.bool("restarted") -> Note("Started again last night after a stretch with no readings. The evening level before it is a typical one, so the morning figure can be a few points off.")
                 b.bool("settling") -> Note("First night: it started from a typical evening level, so the morning figure can be a few points off.")
@@ -461,7 +462,7 @@ fun BodyBatteryScreen(nav: Nav, view: AppView?) {
                 }
                 AnimatedVisibility(showHow) {
                     Column(Modifier.padding(top = 8.dp)) {
-                        Note("Sleep refills it, faster when your heart rate is low and HRV high for you, and in deep sleep.")
+                        Note("Sleep refills it, every hour asleep counting. How much a night counts comes from its first four hours: heart rate and HRV against the same hours of your last 28 nights (between 60 % and 125 % of a typical night).")
                         Note("Stress drains it: about 10 an hour when stressed, 3 when engaged; restored moments give a little back.")
                         Note("Activity drains it: about 7 an hour at a brisk walk, 20 at a run. Being awake costs a little too.")
                         Note("It carries over from one day to the next, and only moves on readings from your ring. While it's off there's no level; a short break (under 3 hours) costs what being awake would, and after a longer one it starts again from the next night you wear it.")
@@ -620,4 +621,19 @@ fun EnergyCheckIn(view: AppView?) {
         Spacer(Modifier.height(4.dp))
         Note(tuningNote(view))
     }
+}
+
+/** How much last night counted and why, when it was notably more or less than typical. */
+private fun nightNote(b: JSONObject): String? {
+    val n = b.optJSONObject("night") ?: return null
+    val counted = n.num("counted_pct") ?: return null
+    if (counted in 95.0..105.0) return null
+    val hr = n.num("early_hr_vs_usual")
+    val hrv = n.num("early_hrv_vs_usual_pct")
+    val why = buildList {
+        if (hr != null && kotlin.math.abs(hr) >= 2) add("heart rate in the first hours ${if (hr > 0) "%.0f bpm above".format(hr) else "%.0f bpm below".format(-hr)} your usual")
+        if (hrv != null && kotlin.math.abs(hrv) >= 8) add("HRV ${if (hrv > 0) "%.0f%% higher".format(hrv) else "%.0f%% lower".format(-hrv)}")
+        if ((n.num("other_pct") ?: 100.0) < 97) add("breathing disturbances, temperature or breathing rate")
+    }
+    return "Last night counted as ${counted.toInt()}% of a typical night" + (if (why.isEmpty()) "." else ": " + why.joinToString(", ") + ".")
 }
