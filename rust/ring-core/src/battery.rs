@@ -43,6 +43,20 @@ pub struct Params {
     pub temp: f64,
     /// …and per breath a minute above your usual + 0.5.
     pub breath_rate: f64,
+    /// How much the night's charge moves per bpm of heart rate in its first hours above
+    /// your usual for those hours…
+    #[serde(default = "default_recovery_hr")]
+    pub recovery_hr: f64,
+    /// …and per unit of ln(HRV / your usual) over the same hours.
+    #[serde(default = "default_recovery_hrv")]
+    pub recovery_hrv: f64,
+}
+
+fn default_recovery_hr() -> f64 {
+    RECOVERY_HR
+}
+fn default_recovery_hrv() -> f64 {
+    RECOVERY_HRV
 }
 
 impl Default for Params {
@@ -56,6 +70,8 @@ impl Default for Params {
             breathing: BREATHING,
             temp: TEMP,
             breath_rate: BREATH_RATE,
+            recovery_hr: RECOVERY_HR,
+            recovery_hrv: RECOVERY_HRV,
         }
     }
 }
@@ -70,6 +86,15 @@ const SLEEP_RATE: f64 = 0.0171;
 const BREATHING: f64 = 0.012;
 const TEMP: f64 = 0.4;
 const BREATH_RATE: f64 = 0.08;
+/// The night's recovery, Polar-style: heart rate and HRV over the 4 hours from 30
+/// minutes after you fall asleep, against the same hours of the 28 nights before. 6 bpm
+/// above usual counts the night as 82 %, HRV 20 % below as 92 %; it stays within
+/// 60–125 %. (Scoring each 5 minutes against the whole night's average instead made
+/// early-night hours, when heart rate is always higher, count for almost nothing.)
+const RECOVERY_HR: f64 = 0.03;
+const RECOVERY_HRV: f64 = 0.35;
+const RECOVERY_MIN: f64 = 0.6;
+const RECOVERY_MAX: f64 = 1.25;
 /// Per awake quarter-hour with a stress reading, at `stress` = 1: stressed costs 10 an
 /// hour, engaged 3.2, relaxed 1.2, and restored gives back up to 3.2 (less as the gauge
 /// fills). A desk day with Oura's typical 1½ stressed hours ends around 30–40.
@@ -113,17 +138,6 @@ fn points(v: &Value) -> Vec<(f64, f64)> {
         .unwrap_or_default()
 }
 
-fn near(series: &[(f64, f64)], t: f64, within: f64) -> Option<f64> {
-    let i = series.partition_point(|p| p.0 < t);
-    [i.checked_sub(1), Some(i)]
-        .into_iter()
-        .flatten()
-        .filter_map(|j| series.get(j))
-        .filter(|p| (p.0 - t).abs() <= within)
-        .min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs()))
-        .map(|p| p.1)
-}
-
 fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.is_empty() {
         return None;
@@ -150,30 +164,31 @@ struct Tally {
     awake: f64,
 }
 
-/// How restful one 5-minute stretch of sleep is (0.05 – 1.6; 1 = a typical stretch
-/// of your nights): lower heart rate and higher HRV than your usual sleep charge
-/// faster, and deep sleep more than REM; awake stretches barely charge.
-fn sleep_quality(
-    hr: Option<f64>,
-    hrv: Option<f64>,
-    stage: Option<u64>,
-    hr_base: f64,
-    hrv_base: f64,
-) -> f64 {
-    let mut q = 1.0;
-    if let Some(h) = hr {
-        q -= 0.07 * (h - hr_base);
-    }
-    if let Some(r) = hrv.filter(|_| hrv_base > 0.0) {
-        q += 0.8 * (r / hrv_base).ln();
-    }
-    q *= match stage {
-        Some(1) => 1.15,
-        Some(3) => 0.9,
+/// How much 5 minutes in a sleep stage charge: deep a little more, REM a little less,
+/// awake in bed hardly at all.
+fn stage_factor(stage: Option<u64>) -> f64 {
+    match stage {
+        Some(1) => 1.1,
+        Some(3) => 0.95,
         Some(4) => 0.15,
         _ => 1.0,
+    }
+}
+
+/// Mean heart rate and HRV over the 4 hours from 30 minutes after sleep onset.
+fn early_window(s: &Value) -> (Option<f64>, Option<f64>) {
+    let Some(start) = s["start_unix"].as_f64() else { return (None, None) };
+    let first = s["stages_5min"]
+        .as_array()
+        .and_then(|a| a.iter().position(|v| v.as_u64().is_some_and(|c| c != 4)))
+        .unwrap_or(0);
+    let from = start + first as f64 * 300.0 + 1800.0;
+    let to = from + 4.0 * 3600.0;
+    let mean_in = |v: &Value| {
+        let xs: Vec<f64> = points(v).into_iter().filter(|(t, x)| *t >= from && *t < to && *x > 0.0).map(|p| p.1).collect();
+        (xs.len() >= 6).then(|| xs.iter().sum::<f64>() / xs.len() as f64)
     };
-    q.clamp(0.05, 1.6)
+    (mean_in(&s["hr"]), mean_in(&s["hrv_series"]))
 }
 
 /// Add `body_battery` to each day (any order) and return the level now, if known.
@@ -196,8 +211,9 @@ pub fn attach_with(days: &mut [Value], tz: f64, now: f64, p: &Params) -> Option<
     let series = |f: &dyn Fn(&Value) -> Option<f64>| -> Vec<Option<f64>> {
         order.iter().map(|&(_, i)| f(&days[i]["sleep"]).filter(|v| v.is_finite() && *v > 0.0)).collect()
     };
-    let hr_n = series(&|s| s["avg_hr"].as_f64().or_else(|| s["lowest_hr"].as_f64().map(|l| l + 6.0)));
-    let hrv_n = series(&|s| s["hrv"].as_f64());
+    let early: Vec<(Option<f64>, Option<f64>)> = order.iter().map(|&(_, i)| early_window(&days[i]["sleep"])).collect();
+    let ehr_n: Vec<Option<f64>> = early.iter().map(|e| e.0).collect();
+    let ehrv_n: Vec<Option<f64>> = early.iter().map(|e| e.1).collect();
     let rr_n = series(&|s| s["breath"].as_f64());
     let usual = |v: &[Option<f64>], k: usize| -> Option<f64> {
         let before: Vec<f64> = v[k.saturating_sub(28)..k].iter().flatten().copied().collect();
@@ -213,10 +229,17 @@ pub fn attach_with(days: &mut [Value], tz: f64, now: f64, p: &Params) -> Option<
     let mut quarters: BTreeMap<i64, Quarter> = BTreeMap::new();
     // which day each sleep quarter belongs to (a night belongs to the day you wake)
     let mut sleep_day: BTreeMap<i64, i64> = BTreeMap::new();
+    // per day: the main night's recovery factor, early heart rate vs usual, HRV ratio
+    let mut night_info: BTreeMap<i64, (f64, Option<f64>, Option<f64>)> = BTreeMap::new();
+    let mut night_factors: BTreeMap<i64, f64> = BTreeMap::new();
     for (k_day, &(day, i)) in order.iter().enumerate() {
         let d = &days[i];
-        let hr_base = usual(&hr_n, k_day).unwrap_or(60.0);
-        let hrv_base = usual(&hrv_n, k_day).unwrap_or(0.0);
+        // the night's recovery: its first hours against the same hours of earlier nights
+        let hr_dev = ehr_n[k_day].zip(usual(&ehr_n, k_day)).map(|(a, u)| a - u);
+        let hrv_ratio = ehrv_n[k_day].zip(usual(&ehrv_n, k_day)).filter(|(_, u)| *u > 0.0).map(|(a, u)| a / u);
+        let recovery = (1.0 - p.recovery_hr * hr_dev.unwrap_or(0.0) + p.recovery_hrv * hrv_ratio.map_or(0.0, f64::ln))
+            .clamp(RECOVERY_MIN, RECOVERY_MAX);
+        night_info.insert(day, (recovery, hr_dev, hrv_ratio));
         // the main night's charge drops with breathing disturbances, a raised temperature
         // and faster breathing than usual (illness, alcohol, a rough night)
         let night_factor = {
@@ -228,6 +251,7 @@ pub fn attach_with(days: &mut [Value], tz: f64, now: f64, p: &Params) -> Option<
                 * (1.0 - p.temp * (temp - 0.1).max(0.0)).clamp(0.6, 1.0)
                 * (1.0 - p.breath_rate * (rr - 0.5).max(0.0)).clamp(0.75, 1.0)
         };
+        night_factors.insert(day, night_factor);
         if let Some(m) = d["activity"]["met_15min"].as_array() {
             for (k, v) in m.iter().enumerate().take(96) {
                 if let Some(x) = v.as_f64() {
@@ -261,21 +285,14 @@ pub fn attach_with(days: &mut [Value], tz: f64, now: f64, p: &Params) -> Option<
             if !(end > start && end - start < 16.0 * 3600.0) {
                 continue;
             }
-            let factor = if n == 0 && s["start_unix"].as_f64() == Some(start) { night_factor } else { 1.0 };
-            let hr = points(&sp["hr"]);
-            let hrv = points(&sp["hrv_series"]);
+            let main = n == 0 && s["start_unix"].as_f64() == Some(start);
+            let factor = if main { night_factor * recovery } else { 1.0 };
             let stages = sp["stages_5min"].as_array();
             let mut t = start;
             let mut k = 0usize;
             while t < end {
                 let stage = stages.and_then(|a| a.get(k)).and_then(|v| v.as_u64());
-                let q = sleep_quality(
-                    near(&hr, t + 150.0, 450.0),
-                    near(&hrv, t + 150.0, 450.0),
-                    stage,
-                    hr_base,
-                    hrv_base,
-                );
+                let q = stage_factor(stage);
                 sleep_day.insert(qn(t), day);
                 let e = quarters.entry(qn(t)).or_default();
                 e.asleep = (e.asleep + 1.0).min(3.0);
@@ -457,6 +474,14 @@ pub fn attach_with(days: &mut [Value], tz: f64, now: f64, p: &Params) -> Option<
             "sleep_ranges": sleep_ranges,
             "active_ranges": active_ranges,
             "off_ranges": off_ranges,
+            // how much last night counted, against a typical night of the same length
+            "night": night_info.get(&day).filter(|_| days[i]["sleep"]["start_unix"].is_number()).map(|(rec, hr, hrv)| json!({
+                "counted_pct": ((rec * night_factors.get(&day).copied().unwrap_or(1.0)) * 100.0).round(),
+                "recovery_pct": (rec * 100.0).round(),
+                "other_pct": (night_factors.get(&day).copied().unwrap_or(1.0) * 100.0).round(),
+                "early_hr_vs_usual": hr.map(|h| (h * 10.0).round() / 10.0),
+                "early_hrv_vs_usual_pct": hrv.map(|r| ((r - 1.0) * 100.0).round()),
+            })),
             "has_stress": days[i]["stress"]["timeline"].as_array().is_some_and(|a| a.iter().any(|v| v.is_string())),
         });
     }
@@ -707,13 +732,13 @@ mod tests {
         attach(&mut calm, 0.0, now);
         attach(&mut rough, 0.0, now);
         let (c, r) = (&calm[3]["body_battery"], &rough[3]["body_battery"]);
-        assert!(
-            r["wake"].as_f64().unwrap() < c["wake"].as_f64().unwrap() - 15.0,
-            "{c} {r}"
-        );
-        // four stressed hours would cost 48; the gauge runs dry first
-        assert!(r["drained_stress"].as_f64().unwrap() >= 20.0, "{r}");
-        assert!(r["low"].as_f64().unwrap() < 5.0, "{r}");
+        // a rough night counts for less, but a full night still charges (at least 60 %)
+        assert!(r["wake"].as_f64().unwrap() < c["wake"].as_f64().unwrap() - 8.0, "{c} {r}");
+        assert!(r["charged_sleep"].as_f64().unwrap() > 0.6 * c["charged_sleep"].as_f64().unwrap(), "{c} {r}");
+        assert_eq!(r["night"]["recovery_pct"], 60.0, "{r}");
+        // four stressed hours cost 40 from a lower start
+        assert!(r["drained_stress"].as_f64().unwrap() >= 30.0, "{r}");
+        assert!(r["low"].as_f64().unwrap() < 20.0, "{r}");
         assert!(
             r["end"].as_f64().unwrap() < c["end"].as_f64().unwrap() - 30.0,
             "{c} {r}"
